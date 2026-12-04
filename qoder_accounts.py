@@ -1898,7 +1898,7 @@ def http_json(url, data=None, method=None, headers=None, timeout=30,
 # API Key 列表整体覆盖（实测会导致默认密码 admin 重新可用、Key 全清）。
 RESERVED_ACCOUNT_UIDS = frozenset({
 "settings", "machine_identity", "usage", "usage-summary",
-"scheduler", "state", "models-cache", "max-output-limits",
+"scheduler", "state", "models-cache", "max-output-limits", "egress", "proxy-slots",
 })
 
 
@@ -1918,6 +1918,13 @@ class Account(object):
     def __init__(self, data, path=None):
         data = data or {}
         self.path = path
+        # Preserve malformed-present routing data verbatim: validation blocks it;
+        # ordinary serialization must never turn it into absent/legacy routing.
+        self._egress_present = "egress" in data
+        self.egress = copy.deepcopy(data.get("egress"))
+        self.egress_revision = data.get("egressRevision", 0)
+        self._legacy_proxy_present = "proxy" in data
+        self._legacy_proxy = copy.deepcopy(data.get("proxy"))
         self.uid = str(data.get("uid") or "")
         self.nickname = str(data.get("nickname") or "")
         # issue #69：账号备注（纯展示，不参与任何判定）
@@ -2049,7 +2056,14 @@ class Account(object):
         return not name.endswith("." + VPC_DOMAIN_SUFFIX)
 
     def to_dict(self):
+        routing = {}
+        if self._egress_present or self.egress is not None:
+            routing["egress"] = copy.deepcopy(self.egress)
+            routing["egressRevision"] = self.egress_revision
+        if self._legacy_proxy_present:
+            routing["proxy"] = copy.deepcopy(self._legacy_proxy)
         return {
+            **routing,
             "uid": self.uid,
             "nickname": self.nickname,
             "group": self.group,
@@ -4365,6 +4379,10 @@ class AccountPool(object):
         self.quota_refresher = None
         # task-61 §2.6：临期加权轮询的运行期状态（uid -> 当前累计权重，重启即重置）
         self._expiry_weights = {}
+        from qoder_egress import EgressCoordinator, ROUTE_LOCK
+        from qoder_proxy_slots import SlotStore
+        self.egress = EgressCoordinator(
+            self, SlotStore(self.dir, route_lock=ROUTE_LOCK))
         _ACTIVE_POOL = self
 
     def load(self):
@@ -4404,6 +4422,20 @@ class AccountPool(object):
 
     def add(self, account):
         with self._lock:
+            uid = account.uid
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid) or
+                    is_reserved_account_uid(uid) or
+                    uid.upper() in {"CON", "PRN", "AUX", "NUL"} or
+                    re.fullmatch(r"(?:COM|LPT)[1-9]", uid.upper())):
+                raise ValueError("invalid_account_uid")
+            if any(a.uid != uid and a.uid.casefold() == uid.casefold()
+                   for a in self.accounts):
+                raise ValueError("account_uid_collision")
+            if os.path.isdir(self.dir):
+                for name in os.listdir(self.dir):
+                    if (name.casefold() == (uid + ".json").casefold() and
+                            name != uid + ".json"):
+                        raise ValueError("account_uid_collision")
             existing = self.get(account.uid)
             if existing is not None:
                 if existing.realm_config()["domain"] != account.realm_config()["domain"]:
@@ -4418,10 +4450,22 @@ class AccountPool(object):
                     account.last_checkin = existing.last_checkin
                 if not account.personal_token and existing.personal_token:
                     account.personal_token = existing.personal_token
-                self.accounts[self.accounts.index(existing)] = account
-            else:
-                self.accounts.append(account)
-            account.save(self.dir)
+                # Reimport preserves the committed route, never incoming defaults.
+                account._egress_present = existing._egress_present
+                account.egress = copy.deepcopy(existing.egress)
+                account.egress_revision = existing.egress_revision
+                account._legacy_proxy_present = existing._legacy_proxy_present
+                account._legacy_proxy = copy.deepcopy(existing._legacy_proxy)
+            # Do not publish an unpublished candidate when persistence fails.
+            # Serialize invalidation with background saves using the existing
+            # save lock; broader route-lock integration is handled separately.
+            with _SAVE_LOCK:
+                account.save(self.dir)
+                if existing is not None:
+                    existing._superseded = True
+                    self.accounts[self.accounts.index(existing)] = account
+                else:
+                    self.accounts.append(account)
             return account
 
     def remove(self, uid):
@@ -4429,8 +4473,10 @@ class AccountPool(object):
             account = self.get(uid)
             if account is None:
                 return False
-            account.delete()
-            self.accounts.remove(account)
+            with _SAVE_LOCK:
+                account.delete()
+                account._superseded = True
+                self.accounts.remove(account)
             return True
 
     # -- 限额护栏（task-61）------------------------------------------------
