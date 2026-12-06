@@ -6751,8 +6751,8 @@ async function openProxySlots(){
   const container = document.getElementById('proxySlotsManager');
   container.hidden = false;
   if(!window.QoderProxySlots){ container.textContent = 'Proxy Slots asset unavailable.'; return; }
-  if(window.proxySlotsManager){ await window.proxySlotsManager.refresh(); return; }
-  window.proxySlotsManager = window.QoderProxySlots.mount(container, {request: async (path, {method, body}) => {
+  if(window.qoderProxySlotsController){ await window.qoderProxySlotsController.refresh(); return; }
+  window.qoderProxySlotsController = window.QoderProxySlots.mount(container, {request: async (path, {method, body}) => {
     const response = await fetch(path, {
       method, cache:'no-store', credentials:'same-origin',
       headers:authHeaders(body === undefined ? {} : {'Content-Type':'application/json'}),
