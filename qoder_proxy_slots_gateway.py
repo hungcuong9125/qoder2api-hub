@@ -88,6 +88,7 @@ def dispatch(handler, pool):
                     except EgressError:
                         binding, error = None, 'invalid_binding'
                     accounts.append({'uid': account.uid,
+                                     'nickname': account.nickname,
                                      'egress': binding,
                                      'egressRevision': account.egress_revision,
                                      'error': error})

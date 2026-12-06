@@ -33,7 +33,7 @@
     const heading = node('h3', 'Proxy slots', container);
     heading.className = 'ps-heading';
     const notes = node('details', undefined, container);
-    node('summary', 'Integration preview · Giới hạn & lưu ý bảo mật', notes);
+    node('summary', 'Integration preview · Security notes', notes);
     node('p', 'INTEGRATION PREVIEW — release review pending. Account and gateway login routes are wired; this is not OS-wide traffic isolation. Browser OAuth approval uses the browser connection. Shared slots do not guarantee unique IPs. Disabling prevents new admissions, not already-open streams. HTTP proxy authentication is unencrypted on the proxy leg.', notes);
     const status = node('p', '', container);
     const list = node('div', undefined, container);
@@ -137,7 +137,7 @@
       const previousUid = uid.value;
       accounts = Array.isArray(data.accounts) ? data.accounts : [];
       uid.replaceChildren();
-      accounts.forEach(a => { const option = node('option', a.uid, uid); option.value = a.uid; });
+      accounts.forEach(a => { const option = node('option', a.nickname ? a.nickname + ' (' + a.uid + ')' : a.uid, uid); option.value = a.uid; });
       if (accounts.some(a => a.uid === previousUid)) uid.value = previousUid;
       chooseAccount();
     }

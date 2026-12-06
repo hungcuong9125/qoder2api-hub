@@ -6769,6 +6769,7 @@ let PANEL_STATUS = {};
 
 async function openProxySlots(){
   const container = document.getElementById('proxySlotsManager');
+  if(!container.hidden){ container.hidden = true; return; }
   container.hidden = false;
   if(!window.QoderProxySlots){ container.textContent = 'Proxy Slots asset unavailable.'; return; }
   if(window.qoderProxySlotsController){ await window.qoderProxySlotsController.refresh(); return; }
