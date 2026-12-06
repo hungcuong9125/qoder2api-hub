@@ -5,6 +5,7 @@ trusted origin, never a reflected Host header. Responses never authorize CORS.
 Probe callback(snapshot, *, target, follow_redirects, timeout, admit) must enforce
 admit before every connection, honor timeout and return a bool, never a body.
 """
+from types import SimpleNamespace
 import json
 import re
 import threading
@@ -86,6 +87,32 @@ class ProxySlotsAdmin:
         if path in (BASE, BASE + '/export') and method == 'GET':
             self._keys(p, ())
             return 200, self._metadata()
+        if path == BASE + '/test' and method == 'POST':
+            self._keys(p, ('endpoint', 'auth', 'slotId'), ('endpoint',))
+            from qoder_proxy_slots import _endpoint, _auth
+            endpoint = _endpoint(p['endpoint'])
+            auth = _auth(p.get('auth'))
+            if p.get('slotId'):
+                saved = self.store.snapshot(p['slotId'])
+                if 'auth' not in p:
+                    auth = saved.auth
+            if self.probe is None or self.endpoint_policy is None:
+                return 503, {'error': 'probe_unavailable'}
+            if not self._probe_lock.acquire(False):
+                return 429, {'error': 'probe_rate_limited'}
+            try:
+                if self.clock() < self._next_probe:
+                    return 429, {'error': 'probe_rate_limited'}
+                self._next_probe = self.clock() + 5
+                snapshot = SimpleNamespace(endpoint=endpoint, auth=auth, id='draft', generation=0)
+                def admit():
+                    if self.endpoint_policy(endpoint) is not True:
+                        raise SlotStoreError('invalid_endpoint')
+                admit()
+                ok = self.probe(snapshot, target=TARGET, follow_redirects=False, timeout=10, admit=admit) is True
+                return 200, {'ok': ok, 'code': 'reachable' if ok else 'probe_failed'}
+            finally:
+                self._probe_lock.release()
         if path == BASE + '/bind' and method == 'POST':
             self._keys(p, ('uid', 'egress', 'accountRevision'), ('uid', 'egress', 'accountRevision'))
             if not isinstance(p['uid'], str) or not 1 <= len(p['uid']) <= 200:

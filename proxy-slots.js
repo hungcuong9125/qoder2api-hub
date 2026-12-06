@@ -89,8 +89,19 @@
       if (clear) clear.addEventListener('change', () => { username.value = ''; password.value = ''; username.disabled = password.disabled = clear.checked; });
       const actions = node('div', undefined, form); actions.className = 'ps-editor-actions';
       const save = node('button', 'Save', actions); save.type = 'submit';
-      let checkAfterSave = false;
-      button('Save & check proxy', actions, () => { if (form.reportValidity()) { checkAfterSave = true; form.requestSubmit(); } });
+      const check = button('Check proxy', actions, async () => {
+        if (!host.reportValidity() || !port.reportValidity()) return;
+        const body = {endpoint: {scheme: scheme.value, host: host.value, port: Number(port.value)}};
+        if (username.value || password.value) body.auth = {username: username.value, password: password.value};
+        else if (clear && clear.checked) body.auth = null;
+        else if (s) body.slotId = s.id;
+        check.disabled = true;
+        try {
+          const result = await call(BASE + '/test', 'POST', body);
+          if (result) status.textContent = result.ok ? 'Cloudflare reachable through this proxy. No changes saved.' : 'Connection probe failed; no direct fallback. No changes saved.';
+        } finally { check.disabled = false; }
+      });
+      check.className = 'ps-check-draft';
       button('Cancel', actions, () => { username.value = ''; password.value = ''; editor.replaceChildren(); });
       form.addEventListener('submit', async event => {
         event.preventDefault();
@@ -107,17 +118,7 @@
         body = null;
         const result = await pending;
         save.disabled = false;
-        if (result) {
-          editor.replaceChildren(); await refresh();
-          if (checkAfterSave) {
-            const saved = s || (result.slots || []).find(item => item.name === name.value && item.endpoint.host === host.value && Number(item.endpoint.port) === Number(port.value));
-            if (saved) {
-              const checked = await call(BASE + '/' + saved.id + '/test', 'POST', {revision});
-              if (checked) status.textContent = checked.ok ? 'Cloudflare reachable through this proxy.' : 'Connection probe failed; no direct fallback.';
-            } else status.textContent = 'Saved. Use Check proxy in the slot list.';
-          }
-        }
-        checkAfterSave = false;
+        if (result) { editor.replaceChildren(); await refresh(); }
       });
     }
     async function refresh() {
