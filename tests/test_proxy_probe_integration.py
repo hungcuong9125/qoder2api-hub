@@ -17,11 +17,11 @@ class ProbeIntegration(unittest.TestCase):
         self.slot = self.store.create(name='fixture', endpoint={'scheme':'http','host':'127.0.0.1','port':1080},
             auth={'username':'synthetic-user','password':'synthetic-secret'}, expected_revision=self.store.revision)
         self.api = ProxySlotsAdmin(self.pool.egress, self.store, probe=probe, endpoint_policy=lambda e: True)
-    def test_fixed_head_target_credential_separation_and_shared_rate_limit(self):
+    def test_fixed_get_target_credential_separation_and_shared_rate_limit(self):
         @contextlib.contextmanager
         def transport(req, **kw):
             self.assertEqual(req.full_url, TARGET)
-            self.assertEqual(req.get_method(), 'HEAD')
+            self.assertEqual(req.get_method(), 'GET')
             self.assertIsNone(req.data)
             self.assertNotIn('authorization', {h.lower() for h in req.headers})
             self.assertNotIn('proxy-authorization', {h.lower() for h in req.headers})

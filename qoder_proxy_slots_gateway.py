@@ -36,7 +36,7 @@ def probe(snapshot, *, target, follow_redirects, timeout, admit):
                                auth.password if auth else None),
         admit=lambda route: admit(), slot_id=snapshot.id, generation=snapshot.generation)
     try:
-        with open_url(Request(TARGET, method='HEAD'), route=route, owner=owner,
+        with open_url(Request(TARGET, method='GET'), route=route, owner=owner,
                       timeout=timeout, follow_redirects=False) as response:
             return 200 <= response.status < 300
     except HTTPError as exc:

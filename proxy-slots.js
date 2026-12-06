@@ -81,21 +81,23 @@
       const scheme = select('Protocol', ['http','socks5','socks5h'].map(x => [x,x]), form);
       const host = input('Host (no credentials)', form); host.required = true; host.maxLength = 253;
       const port = input('Port', form, 'number'); port.min = '1'; port.max = '65535'; port.required = true;
-      const action = select('Credentials', (s ? ['preserve','replace','clear'] : ['clear','replace']).map(x => [x,x]), form);
+      node('p', s ? 'Username / password optional. Leave both blank to keep saved authentication.' : 'Username / password optional. Leave blank for a proxy without authentication.', form);
       const username = input('Username', form); username.maxLength = 4096;
       const password = input('Password', form, 'password'); password.maxLength = 4096; password.autocomplete = 'new-password';
-      const clear = input('Confirm credential clearing', form, 'checkbox');
-      const changed = input('Confirm endpoint change', form, 'checkbox');
+      const clear = s ? input('Remove saved username / password', form, 'checkbox') : null;
       if (s) { name.value = s.name; scheme.value = s.endpoint.scheme; host.value = s.endpoint.host; port.value = s.endpoint.port; }
-      const toggle = () => { username.value = ''; password.value = ''; username.disabled = password.disabled = action.value !== 'replace'; };
-      toggle(); action.addEventListener('change', toggle);
+      if (clear) clear.addEventListener('change', () => { username.value = ''; password.value = ''; username.disabled = password.disabled = clear.checked; });
       const save = node('button', 'Save', form); save.type = 'submit';
       button('Cancel', form, () => { username.value = ''; password.value = ''; editor.replaceChildren(); });
       form.addEventListener('submit', async event => {
         event.preventDefault();
-        let body = {revision: editRevision, name: name.value, endpoint: {scheme: scheme.value, host: host.value, port: Number(port.value)}, authAction: action.value};
-        if (s) { body.confirmClear = clear.checked; body.confirmEndpointChange = changed.checked; }
-        if (action.value === 'replace') body.auth = {username: username.value, password: password.value};
+        const authAction = clear && clear.checked ? 'clear' : (username.value || password.value ? 'replace' : (s ? 'preserve' : 'clear'));
+        const endpoint = {scheme: scheme.value, host: host.value, port: Number(port.value)};
+        const endpointChanged = s && (endpoint.scheme !== s.endpoint.scheme || endpoint.host !== s.endpoint.host || endpoint.port !== s.endpoint.port);
+        if (endpointChanged && !window.confirm('Change proxy endpoint for all accounts using this slot?')) return;
+        let body = {revision: editRevision, name: name.value, endpoint, authAction};
+        if (s) { body.confirmClear = !!(clear && clear.checked); body.confirmEndpointChange = !!endpointChanged; }
+        if (authAction === 'replace') body.auth = {username: username.value, password: password.value};
         // Clear input nodes before the first await, including rejected requests.
         username.value = ''; password.value = ''; save.disabled = true;
         const pending = call(s ? BASE + '/' + s.id : BASE, s ? 'PATCH' : 'POST', body);
@@ -128,9 +130,9 @@
           if (!window.confirm('Delete this unreferenced slot permanently?')) return;
           if (await call(BASE + '/' + s.id, 'DELETE', {revision})) await refresh();
         });
-        button('Test connection', row, async () => {
+        button('Check proxy', row, async () => {
           const result = await call(BASE + '/' + s.id + '/test', 'POST', {revision});
-          if (result) status.textContent = result.ok ? 'Fixed destination reachable. Connection only: not account validity or exit-IP verification.' : 'Connection probe failed; no direct fallback.';
+          if (result) status.textContent = result.ok ? 'Cloudflare reachable through this proxy. This does not verify your Qoder account.' : 'Connection probe failed; no direct fallback.';
         });
       });
       if (Array.from(slot.options).some(o => o.value === previous)) slot.value = previous;

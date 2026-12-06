@@ -13,7 +13,7 @@ import time
 from qoder_proxy_slots import SlotStoreError, ReferenceInventory
 
 BASE = '/api/proxy-slots'
-TARGET = 'https://www.qoder.com/'
+TARGET = 'https://ipv4-check-perf.radar.cloudflare.com/api/info'
 HEADERS = {'Cache-Control': 'no-store', 'Content-Type': 'application/json',
            'X-Content-Type-Options': 'nosniff'}
 SAFE_ERRORS = frozenset(('stale_revision', 'route_changed', 'slot_missing',
