@@ -37,6 +37,24 @@ class ProbeIntegration(unittest.TestCase):
             self.assertNotIn('synthetic', str(result))
             self.assertEqual(self.api.dispatch('POST', path, {'revision':self.store.revision}, authorized=True)[0],429)
             self.assertEqual(network.call_count,1)
+    def test_draft_uses_typed_snapshot_without_persistence(self):
+        revision = self.store.revision
+        @contextlib.contextmanager
+        def transport(req, **kw):
+            self.assertEqual(req.full_url, TARGET)
+            self.assertEqual(kw['route'].endpoint.host, '127.0.0.1')
+            self.assertEqual(kw['route'].endpoint.password, 'draft-secret')
+            kw['route'].admit(kw['route'])
+            yield mock.Mock(status=200)
+        with mock.patch.object(T, 'open_url', side_effect=transport) as network:
+            result = self.api.dispatch('POST', BASE+'/test', {
+                'endpoint': {'scheme':'http','host':'127.0.0.1','port':1080},
+                'auth': {'username':'draft-user','password':'draft-secret'}}, authorized=True)
+            self.assertEqual(result[0], 200)
+            self.assertTrue(result[1]['ok'])
+            network.assert_called_once()
+        self.assertEqual(self.store.revision, revision)
+
     def test_arbitrary_target_and_redirect_probe_rejected(self):
         with mock.patch.object(T, 'open_url') as network:
             for target, redirects in [('https://attacker.invalid/',False),(TARGET,True)]:

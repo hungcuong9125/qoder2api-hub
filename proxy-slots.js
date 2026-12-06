@@ -99,7 +99,7 @@
         try {
           const result = await call(BASE + '/test', 'POST', body);
           if (result) status.textContent = result.ok ? 'Cloudflare reachable through this proxy. No changes saved.' : 'Connection probe failed; no direct fallback. No changes saved.';
-        } finally { check.disabled = false; }
+        } finally { setTimeout(() => { check.disabled = false; }, 5000); }
       });
       check.className = 'ps-check-draft';
       button('Cancel', actions, () => { username.value = ''; password.value = ''; editor.replaceChildren(); });

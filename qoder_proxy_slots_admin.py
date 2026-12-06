@@ -89,9 +89,10 @@ class ProxySlotsAdmin:
             return 200, self._metadata()
         if path == BASE + '/test' and method == 'POST':
             self._keys(p, ('endpoint', 'auth', 'slotId'), ('endpoint',))
-            from qoder_proxy_slots import _endpoint, _auth
-            endpoint = _endpoint(p['endpoint'])
-            auth = _auth(p.get('auth'))
+            from qoder_proxy_slots import _endpoint, _auth, ProxyEndpoint, ProxyAuth
+            endpoint = ProxyEndpoint(**_endpoint(p['endpoint']))
+            raw_auth = _auth(p.get('auth'))
+            auth = ProxyAuth(**raw_auth) if raw_auth is not None else None
             if p.get('slotId'):
                 saved = self.store.snapshot(p['slotId'])
                 if 'auth' not in p:
