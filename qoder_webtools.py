@@ -531,8 +531,8 @@ def run_tool(name, arguments, account=None, context=None, on_result=None, config
     if context and official:
         # A background token refresh can update the account between rounds.
         # Use the same credentials for the cache lookup and signed request.
-        account = copy.copy(account)
         try:
+            account = official.snapshot(account)
             origin = official.service_origin(account)
         except (official.OfficialWebError, ValueError):
             # Let the backend return its normal error without consulting the cache.

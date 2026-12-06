@@ -7,6 +7,7 @@
 """
 import os
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -41,8 +42,11 @@ def _stub(url, *a, **k):
 
 
 A.http_json = _stub
+registry_dir = tempfile.TemporaryDirectory(prefix='proxy-invariant-')
+pool = A.AccountPool(registry_dir.name)
 try:
     acc = A.Account({"uid": "pi1", "realm": "cn", "accessToken": "dt-x"})
+    pool.accounts = [acc]
     try:
         acc.fetch_credits()
     except Exception:
@@ -50,6 +54,8 @@ try:
     n_fetch = len(calls)
 finally:
     A.http_json = orig
+    pool.egress.store.close()
+    registry_dir.cleanup()
 check("fetch_credits 走统一出站函数 http_json（不直连）", n_fetch == 1, n_fetch)
 
 # 基线登记：直连 urlopen 的调用点数量。改动这个数字之前，先确认新点是否带账号凭证。
@@ -62,8 +68,9 @@ check("qoder_accounts.py 直连 urlopen 基线 == 0（出站统一走 _opener_fo
       n_direct == 0, n_direct)
 src_p = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
 n_direct_p = src_p.count("urllib.request.urlopen(")
-# VPC 模型发现使用隔离 opener，公网分支保留 urlopen。
-check("qoder_proxy.py 直连 urlopen 基线 == 3（模型发现另经账号级 opener 选择）", n_direct_p == 3, n_direct_p)
+# Only SYSTEM update check and local health probe retain raw urllib calls.
+# Chat and model discovery now use explicit account-owned open_url routes.
+check("qoder_proxy.py raw urlopen baseline == 0 (classified system_open)", n_direct_p == 0, n_direct_p)
 
 print("")
 print("SUMMARY: TOTAL %d checks, %d passed, %d failed" % (PASS + FAIL, PASS, FAIL))

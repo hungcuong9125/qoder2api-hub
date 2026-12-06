@@ -1119,7 +1119,8 @@ def fetch_models_from_gateway(base_url, api_key, timeout=10):
         base + "/v1/models",
         headers={"Authorization": "Bearer " + str(api_key or "")})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        from qoder_egress import system_open
+        with system_open(request, purpose='agent-provider', timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 401:

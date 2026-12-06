@@ -6,7 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const html = fs.readFileSync(path.join(__dirname, '..', 'dashboard.html'), 'utf8');
-const blocks = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
+const scripts = [...html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)];
+const blocks = scripts.filter(m => !/\bsrc\s*=/.test(m[1])).map(m=>m[2]);
 let passed = 0;
 function check(label, fn){ fn(); passed++; console.log('  [PASS] ' + label); }
 function slice(start, end){
@@ -51,7 +52,7 @@ async function main(){
   check('国际版隐藏且不读取无效 VPC 字段',()=>{a.accountVpcSync('login','intl');assert.equal(h.el('loginVpcFields').hidden,true);assert.equal(h.el('loginVpcEndpoint').disabled,true);assert.equal(a.accountVpcValue('login','intl'),undefined);});
   h.el('loginVpcEndpoint').value='target';
   await a.restartLogin();
-  check('CN start 发送实例并显示服务端实际入口',()=>{assert.deepEqual(h.posts[0],{url:'/accounts/login/start',body:{platform:'CLI',realm:'cn',vpc:'target'}});assert.match(h.el('step1Text').textContent,/VPC · target/);assert.match(h.el('loginLinkBox').innerHTML,/HOST/);assert.equal(h.timers.size,1);});
+  check('CN start 发送实例并显示服务端实际入口',()=>{assert.deepEqual(h.posts[0],{url:'/accounts/login/start',body:{platform:'CLI',realm:'cn',vpc:'target',egress:{mode:'direct'}}});assert.match(h.el('step1Text').textContent,/VPC · target/);assert.match(h.el('loginLinkBox').innerHTML,/HOST/);assert.equal(h.timers.size,1);});
   h.el('loginVpcEndpoint').value='other';a.accountVpcChanged('login');
   check('修改实例立即移除旧链接、停止轮询并取消旧状态',()=>{assert.equal(h.el('loginLinkBox').innerHTML,'');assert.equal(h.timers.size,0);assert.ok(h.posts.some(p=>p.url.endsWith('/cancel')&&p.body.state==='state-target'));assert.match(h.el('loginStatus').textContent,/重新生成/);});
   const late=deferred();h.setPost(url=>url.endsWith('/start')?late.promise:Promise.resolve({}));
@@ -72,7 +73,7 @@ async function main(){
   const shut=harness(), slow=deferred();shut.setPost(url=>url.endsWith('/start')?slow.promise:Promise.resolve({}));const start=shut.ctx.restartLogin();shut.ctx.closeLogin();slow.resolve({state:'closed',authUrl:'https://HOST/closed',vpcEndpoint:'target'});await start;
   check('关闭后迟到 start 不重新开启授权',()=>{assert.equal(shut.el('loginLinkBox').innerHTML,'');assert.equal(shut.timers.size,0);assert.ok(shut.posts.some(p=>p.url.endsWith('/cancel')));});
   const intl=harness();intl.el('radioIntl').checked=true;intl.el('loginVpcMode').value='instance';await intl.ctx.restartLogin();
-  check('国际版 start 不携带 vpc 字段',()=>assert.deepEqual(intl.posts[0].body,{platform:'CLI',realm:'intl'}));
+  check('国际版 start 不携带 vpc 字段',()=>assert.deepEqual(intl.posts[0].body,{platform:'CLI',realm:'intl',egress:{mode:'direct'}}));
   const pub=harness();pub.el('loginVpcMode').value='public';pub.setPost(async()=>({state:'public',authUrl:'https://HOST/public',vpcEndpoint:''}));await pub.ctx.restartLogin();
   check('显式公网保留空串，不误变 null，链接标明公网',()=>{assert.equal(pub.posts[0].body.vpc,'');assert.equal(pub.el('step1Text').textContent,'本次授权入口：公网');});
   const invalid=harness();invalid.el('loginVpcMode').value='instance';await invalid.ctx.restartLogin();
@@ -81,10 +82,10 @@ async function main(){
   check('start 失败不残留链接或定时器',()=>{assert.equal(bad.timers.size,0);assert.equal(bad.el('loginLinkBox').innerHTML,'');assert.match(bad.el('loginStatus').textContent,/TARGET rejected/);assert.equal(bad.el('loginGenerate').disabled,false);});
   for(const [mode,value,expected] of [['inherit','',null],['public','',''],['instance','target','target']]){
     const pat=harness();pat.ctx.openPatImport();pat.el('patInput').value='pt-TOKEN';pat.el('patVpcMode').value=mode;pat.el('patVpcEndpoint').value=value;const button=pat.el('submit');await pat.ctx.doImportPat(button);
-    check('PAT CN '+mode+' 正确发送三态并恢复按钮',()=>{assert.deepEqual(pat.posts[0],{url:'/accounts/import-pat',body:{pat:'pt-TOKEN',realm:'cn',vpc:expected}});assert.equal(button.disabled,false);assert.equal(pat.loads(),1);});
+    check('PAT CN '+mode+' 正确发送三态并恢复按钮',()=>{assert.deepEqual(pat.posts[0],{url:'/accounts/import-pat',body:{pat:'pt-TOKEN',realm:'cn',vpc:expected,egress:{mode:'direct'}}});assert.equal(button.disabled,false);assert.equal(pat.loads(),1);});
   }
   const patIntl=harness();patIntl.ctx.window.VIEW_REALM='intl';patIntl.ctx.openPatImport();patIntl.el('patInput').value='pt-TOKEN';await patIntl.ctx.doImportPat(patIntl.el('submit'));
-  check('PAT 国际版隐藏配置且不发送 vpc',()=>{assert.equal(patIntl.el('patVpcFields').hidden,true);assert.deepEqual(patIntl.posts[0].body,{pat:'pt-TOKEN',realm:'intl'});});
+  check('PAT 国际版隐藏配置且不发送 vpc',()=>{assert.equal(patIntl.el('patVpcFields').hidden,true);assert.deepEqual(patIntl.posts[0].body,{pat:'pt-TOKEN',realm:'intl',egress:{mode:'direct'}});});
   const patBad=harness();patBad.el('patInput').value='pt-TOKEN';patBad.el('patVpcMode').value='instance';await patBad.ctx.doImportPat(patBad.el('submit'));
   check('PAT 空实例不发导入请求',()=>{assert.equal(patBad.posts.length,0);assert.match(patBad.el('patBody').innerHTML,/请填写/);assert.equal(patBad.el('submit').disabled,false);});
   for(const [source,label]of [['account','账号覆盖'],['domain','凭证域推断'],['default','环境默认'],['public','公网']]){

@@ -77,6 +77,46 @@ class AccountPersistenceIntegrationTests(unittest.TestCase):
         self.stale_save(old)
         self.assertEqual(self.disk(), before)
 
+    def test_bind_commit_and_supersede_exclude_concurrent_stale_save(self):
+        old = self.pool.add(self.account())
+        slot = self.slot()
+        entered, completed = threading.Event(), threading.Event()
+        failures = []
+        original = qa.Account.save
+        def stale():
+            entered.set()
+            try: original(old, str(self.root))
+            except Exception as exc: failures.append(exc)
+            finally: completed.set()
+        workers = []
+        def save(candidate, directory):
+            result = original(candidate, directory)
+            if candidate is not old:
+                worker = threading.Thread(target=stale)
+                workers.append(worker); worker.start()
+                self.assertTrue(entered.wait(1))
+                # The replacement is on disk but superseding has not happened.
+                # The outer save lock must still prevent the old writer entering.
+                self.assertFalse(completed.wait(.15))
+            return result
+        with mock.patch.object(qa.Account, 'save', save):
+            self.pool.egress.bind_account(old.uid, {'mode':'slot','slotId':slot.id}, 0)
+        for worker in workers: worker.join(2)
+        self.assertTrue(completed.is_set())
+        self.assertEqual(failures, [])
+        self.pool.load()
+        self.assertEqual(self.pool.get(old.uid).egress, {'mode':'slot','slotId':slot.id})
+        self.assertEqual(self.pool.get(old.uid).egress_revision, 1)
+
+    def test_operations_reclaimed_without_inventory_calls(self):
+        import gc
+        account = self.pool.add(self.account())
+        for _ in range(1000):
+            route = self.pool.egress.account_route(account)
+        del route
+        gc.collect()
+        self.assertEqual(self.pool.egress.operations, {})
+
     def test_old_save_after_delete_never_resurrects(self):
         old = self.pool.add(self.account())
         self.assertTrue(self.pool.remove(old.uid))

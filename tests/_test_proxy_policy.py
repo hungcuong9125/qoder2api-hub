@@ -139,9 +139,12 @@ check("P4 不固化：设死代理 -> 下一次失败；清掉 -> 下一次立�
       dead_failed and alive, (dead_failed, alive))
 
 A.validate_public_http_url = lambda u: None   # 本地回环：测试内放行公网校验
+from qoder_transport import RouteOwner, TransportRoute
+owner = RouteOwner('account', 'synthetic-policy-fixture', 'policy-test')
+route = TransportRoute(owner, 'env', admit=lambda route: None)
 got = None
 try:
-    got = A.http_json(URL, timeout=5, retries=1)
+    got = A.http_json(URL, timeout=5, retries=1, route=route, owner=owner)
     hj_ok = True
 except Exception:
     hj_ok = False
@@ -150,7 +153,7 @@ check("P5 http_json 走修复路径：本地直连成功",
 os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
 hj_dead_failed = False
 try:
-    A.http_json(URL, timeout=3, retries=1)
+    A.http_json(URL, timeout=3, retries=1, route=route, owner=owner)
 except Exception:
     hj_dead_failed = True
 os.environ.pop("HTTP_PROXY")

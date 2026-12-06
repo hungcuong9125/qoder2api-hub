@@ -80,7 +80,8 @@ def latest_release(timeout=8):
         "Accept": "application/vnd.github+json",
         "User-Agent": "qoder-proxy-updater",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    from qoder_egress import system_open
+    with system_open(req, purpose='updater', timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     tag = str(data.get("tag_name") or "").strip()
     if not tag:
@@ -92,7 +93,8 @@ def latest_release(timeout=8):
 
 def _download(url, dest, timeout=120):
     req = urllib.request.Request(url, headers={"User-Agent": "qoder-proxy-updater"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
+    from qoder_egress import system_open
+    with system_open(req, purpose='updater', timeout=timeout) as resp, open(dest, "wb") as fh:
         shutil.copyfileobj(resp, fh)
     return dest
 

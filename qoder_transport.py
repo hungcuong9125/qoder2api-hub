@@ -4,6 +4,7 @@ HTTP proxy credentials are unencrypted on the proxy leg. socks5 resolves target
 names locally; socks5h sends names to the proxy. No retries or connection pool.
 """
 import base64
+import errno
 import dataclasses
 import http.client
 import ipaddress
@@ -18,10 +19,11 @@ import urllib.request
 
 
 class TransportError(urllib.error.URLError):
-    def __init__(self, code, phase, delivery_uncertain=False):
+    def __init__(self, code, phase, delivery_uncertain=False, retryable=False):
         self.code = code
         self.phase = phase
         self.delivery_uncertain = delivery_uncertain
+        self.retryable = retryable
         super().__init__(code)
 
 
@@ -52,8 +54,8 @@ class TransportRoute:
     legacy_policy: str = 'env'
 
 
-def _fail(code, phase='config', uncertain=False):
-    raise TransportError(code, phase, uncertain) from None
+def _fail(code, phase='config', uncertain=False, retryable=False):
+    raise TransportError(code, phase, uncertain, retryable) from None
 
 
 def _validate(route, owner):
@@ -220,6 +222,13 @@ class _Connection(http.client.HTTPConnection):
         self.secure, self.deadline, self.context = secure, deadline, context
         self.deadline_timer = None
         self._deadline_socket = None
+        self._deadline_lock = threading.Lock()
+
+    def cancel_deadline(self):
+        with self._deadline_lock:
+            if self.deadline_timer is not None:
+                self.deadline_timer.cancel()
+            self._deadline_socket = None
 
     def connect(self):
         ep = self.endpoint
@@ -232,10 +241,12 @@ class _Connection(http.client.HTTPConnection):
             self.sock = socket.create_connection(target, _remaining(self.deadline))
             self._deadline_socket = self.sock
             def expire():
-                try:
-                    self._deadline_socket.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+                with self._deadline_lock:
+                    if self._deadline_socket is not None:
+                        try:
+                            self._deadline_socket.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
             self.deadline_timer = threading.Timer(_remaining(self.deadline), expire)
             self.deadline_timer.daemon = True
             self.deadline_timer.start()
@@ -269,17 +280,22 @@ class _Connection(http.client.HTTPConnection):
                 self.deadline_timer.cancel()
             self.close()
             raise
-        except (OSError, http.client.HTTPException):
-            if self.deadline_timer is not None:
-                self.deadline_timer.cancel()
+        except (OSError, http.client.HTTPException) as exc:
+            self.cancel_deadline()
             self.close()
-            _fail('origin_tls_failed' if phase == 'origin_tls' else 'connection_failed', phase)
+            transient = (phase in ('proxy_connect', 'origin_connect') and
+                         (isinstance(exc, TimeoutError) or
+                          getattr(exc, 'errno', None) in (errno.ECONNRESET,
+                              errno.ECONNREFUSED, errno.ETIMEDOUT,
+                              errno.EHOSTUNREACH, errno.ENETUNREACH)))
+            _fail('origin_tls_failed' if phase == 'origin_tls' else 'connection_failed',
+                  phase, retryable=transient)
 
 
 class _Stream:
-    def __init__(self, response, connection, deadline, url):
+    def __init__(self, response, connection, idle_timeout, url):
         self._response, self._connection = response, connection
-        self._deadline = deadline
+        self._idle_timeout = idle_timeout
         self.url = url
         self.headers = response.headers
         self.status = self.code = response.status
@@ -291,9 +307,7 @@ class _Stream:
             if self._response.isclosed():
                 return b''
             if self._socket is not None:
-                self._socket.settimeout(_remaining(self._deadline))
-            else:
-                _remaining(self._deadline)
+                self._socket.settimeout(self._idle_timeout)
             return getattr(self._response, method)(*args)
         except TransportError:
             self.close()
@@ -351,7 +365,9 @@ def open_url(request, *, route, owner, timeout=30, follow_redirects=True,
     validate_url(url) runs on every URL before admission/DNS. redirect_handler
     may be the existing VPC HTTPRedirectHandler; its redirect_request method
     remains authoritative. ssl_context must verify certificates and hostnames.
-    The deadline spans redirects and reads (OS DNS calls are not cancellable).
+    The deadline spans connection setup, headers and redirects (OS DNS calls
+    are not cancellable). After headers, body reads use a per-socket idle timeout.
+    At most one transient TCP-connect retry is allowed, before any request send.
     """
     _validate(route, owner)
     if route.mode == 'legacy' and route.legacy_policy == 'urllib' and not experimental_legacy:
@@ -394,14 +410,24 @@ def open_url(request, *, route, owner, timeout=30, follow_redirects=True,
                 headers['Proxy-Authorization'] = 'Basic ' + _basic(ep)
         timer = None
         try:
-            conn.connect()
+            for attempt in range(2):
+                try:
+                    conn.connect()
+                    break
+                except TransportError as exc:
+                    if (attempt or exc.delivery_uncertain or not exc.retryable
+                            or exc.phase not in ('proxy_connect', 'origin_connect')):
+                        raise
+                    time.sleep(min(0.05, _remaining(deadline)))
             conn.sock.settimeout(_remaining(deadline))
             timer = conn.deadline_timer
             conn.request(req.get_method(), target, body=req.data, headers=headers)
             # Keep a socket reference because getresponse() releases it for close responses.
             sock = conn.sock
             response = conn.getresponse()
-            stream = _Stream(response, conn, deadline, req.full_url)
+            conn.cancel_deadline()
+            sock.settimeout(timeout)
+            stream = _Stream(response, conn, timeout, req.full_url)
             stream._socket = sock
             stream._timer = timer
         except TransportError:

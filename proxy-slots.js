@@ -30,28 +30,42 @@
     };
     container.replaceChildren();
     node('h3', 'Proxy slots', container);
-    node('p', 'Shared slots do not guarantee a unique or stable IP. Disable blocks new admissions; open streams may drain. HTTP proxy authentication is unencrypted on the proxy leg.', container);
+    node('p', 'INTEGRATION PREVIEW — release review pending. Account and gateway login routes are wired; this is not OS-wide traffic isolation. Browser OAuth approval uses the browser connection. Shared slots do not guarantee unique IPs. Disabling prevents new admissions, not already-open streams. HTTP proxy authentication is unencrypted on the proxy leg.', container);
     const status = node('p', '', container);
     const list = node('div', undefined, container);
     const editor = node('div', undefined, container);
     const routes = node('div', undefined, container);
-    const mode = select('Account / login route', [['direct','No proxy (Direct)'],['slot','Proxy slot']], routes);
+    const mode = select('Saved account route (preview)', [['direct','No proxy (Direct)'],['slot','Proxy slot']], routes);
     const slot = select('Slot', [], routes);
-    const uid = input('Account UID', routes);
-    const accountRevision = input('Account revision', routes, 'number'); accountRevision.min = '0';
+    const uid = select('Account', [], routes);
+    let accounts = [];
+    const accountStatus = node('p', '', routes);
+    const chooseAccount = () => {
+      const account = accounts.find(a => a.uid === uid.value);
+      const binding = account && account.egress;
+      mode.value = binding && binding.mode === 'slot' ? 'slot' : 'direct';
+      if (binding && binding.slotId) slot.value = binding.slotId;
+      slot.disabled = mode.value !== 'slot';
+      accountStatus.textContent = !account ? 'No account selected.' :
+        account.error || (binding && !['direct','slot'].includes(binding.mode) ? 'Existing legacy binding: unchanged until explicitly saved.' : 'Saved revision: ' + account.egressRevision);
+    };
+    uid.addEventListener('change', chooseAccount);
+    mode.addEventListener('change', () => { slot.disabled = mode.value !== 'slot'; });
     const getLoginRoute = () => mode.value === 'slot' ? {mode: 'slot', slotId: slot.value} : {mode: mode.value};
     const call = async (path, method, body) => {
       // Do not display server exceptions, response body snippets, or user secrets.
       try {
         const result = await request(path, {method, body});
         if (!result || result.error) throw new Error('request');
-        status.textContent = 'Saved / completed.';
+        if (method !== 'GET') status.textContent = 'Saved / completed. Integration preview; release review pending.';
         return result;
       } catch (_) { status.textContent = 'Request failed. Refresh and check revisions, policy and required confirmations.'; return null; }
     };
     button('Bind account', routes, async () => {
-      await call(BASE + '/bind', 'POST', {uid: uid.value, accountRevision: Number(accountRevision.value), egress: getLoginRoute()});
-      await refresh();
+      const account = accounts.find(a => a.uid === uid.value);
+      if (!account || (mode.value === 'slot' && !slot.value)) { status.textContent = 'Select an account and a valid slot.'; return; }
+      const result = await call(BASE + '/bind', 'POST', {uid: account.uid, accountRevision: account.egressRevision, egress: getLoginRoute()});
+      if (result) await refresh();
     });
     function edit(s) {
       const editRevision = revision;
@@ -98,18 +112,24 @@
         button('Edit', row, () => edit(s));
         button(s.enabled ? 'Disable' : 'Enable', row, async () => {
           if (s.enabled && !window.confirm('Disable for all bindings? Already admitted connections may continue.')) return;
-          await call(BASE + '/' + s.id, 'PATCH', {revision, enabled: !s.enabled}); await refresh();
+          if (await call(BASE + '/' + s.id, 'PATCH', {revision, enabled: !s.enabled})) await refresh();
         });
         button('Delete', row, async () => {
           if (!window.confirm('Delete this unreferenced slot permanently?')) return;
-          await call(BASE + '/' + s.id, 'DELETE', {revision}); await refresh();
+          if (await call(BASE + '/' + s.id, 'DELETE', {revision})) await refresh();
         });
-        button('Test', row, async () => {
+        button('Test connection', row, async () => {
           const result = await call(BASE + '/' + s.id + '/test', 'POST', {revision});
-          if (result) status.textContent = result.ok ? 'Fixed target reachable; not an account or exit-IP verification.' : 'Probe failed.';
+          if (result) status.textContent = result.ok ? 'Fixed destination reachable. Connection only: not account validity or exit-IP verification.' : 'Connection probe failed; no direct fallback.';
         });
       });
       if (Array.from(slot.options).some(o => o.value === previous)) slot.value = previous;
+      const previousUid = uid.value;
+      accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      uid.replaceChildren();
+      accounts.forEach(a => { const option = node('option', a.uid, uid); option.value = a.uid; });
+      if (accounts.some(a => a.uid === previousUid)) uid.value = previousUid;
+      chooseAccount();
     }
     button('New slot', container, () => edit(null));
     button('Refresh', container, refresh);

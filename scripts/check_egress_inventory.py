@@ -93,7 +93,7 @@ def scan_source(source, module):
                 primitive = name
             elif name.startswith('subprocess.') and tail in ('run', 'Popen', 'call', 'check_call', 'check_output', 'getoutput', 'getstatusoutput'):
                 primitive = name
-            elif tail in ('http_json', '_http_json', 'open_url', 'run_runtime_info'):
+            elif tail in ('http_json', '_http_json', 'open_url', 'system_open', 'run_runtime_info'):
                 primitive = 'seam.' + tail
             elif isinstance(node.func, ast.Name) and node.func.id == 'opener':
                 primitive = 'opener.invoke'

@@ -14,6 +14,26 @@
 
 ![网关总览](docs/img/dashboard.png)
 
+## 代理槽升级提醒（待发布审查）
+
+**未配置账号或登录路由时默认 Direct：忽略环境变量和系统代理。** 这是已批准的行为变更；依赖代理的用户应在启用账号前显式绑定代理槽，不能再依赖 `HTTP_PROXY` / `HTTPS_PROXY`。无效绑定或代理槽故障不会自动回退直连。
+
+SOCKS5H 不在本机解析目标域名，仅允许固定官方服务主机；不支持任意自定义目标、IP 字面量、非标准端口或 VPC。远端 DNS 的地址由代理决定，不等同于任意 URL 的公网地址防护。详见 [SOCKS5H 安全边界与升级说明](docs/proxy-slots-socks5h-security.md)。
+
+### Docker 面板 Origin（代理槽管理）
+
+Docker bridge 的客户端地址不是容器回环地址。两个 Compose 文件均显式传入
+`QD_PANEL_ORIGIN=${QD_PANEL_ORIGIN:-http://127.0.0.1:8790}`；默认请从
+`http://127.0.0.1:8790` 打开面板。该值必须精确匹配浏览器的 scheme、host 和发布端口，
+不带路径或末尾 `/`。它不是 API Key，也不绕过面板会话认证。
+
+安全的本地覆盖：在自己的部署 `.env` 中设置 `QD_PANEL_ORIGIN=http://localhost:8790`，
+然后从该地址打开面板（保留默认 `127.0.0.1:8790:8790` 端口发布）。使用 Redis overlay
+时仍采用同一个变量。反向代理 HTTPS 部署应设为实际外部 origin，例如
+`QD_PANEL_ORIGIN=https://gateway.example.com`，不能填容器内部地址或 `*`。
+不要通过放宽全局 Origin 校验解决 403；浏览器地址与配置不一致时应修正配置。
+以上是部署说明，本次开发未重启任何部署。
+
 ## 特性
 
 - **三种协议**：OpenAI Chat Completions、Responses API（Codex）、Anthropic Messages（Claude Code）

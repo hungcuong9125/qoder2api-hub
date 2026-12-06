@@ -46,12 +46,85 @@ def binding_from(data):
     return {'mode': mode}
 
 
+def account_snapshot(pool, account, purpose):
+    """Resolve an account attempt before signing or outbound validation."""
+    if pool is None:
+        raise EgressError('account_registry_required')
+    route = pool.egress.account_route(account, purpose=purpose)
+    if route.mode in ('legacy', 'env'):
+        raise EgressError('explicit_proxy_migration_required')
+    return route
+
+
+# Exact built-in service names, not a suffix allowlist or imported configuration.
+# SOCKS5H delegates resolution to the proxy; local public-IP validation cannot
+# enforce the proxy's DNS answer. Restrict that trust boundary to these services.
+REMOTE_DNS_ACCOUNT_HOSTS = frozenset((
+    'openapi.qoder.com.cn', 'gateway.qoder.com.cn', 'qoder.com.cn',
+    'openapi.qoder.sh', 'api1.qoder.sh', 'api2.qoder.sh', 'api3.qoder.sh',
+    'center.qoder.sh', 'qoder.com',
+))
+
+
+def validate_route_url(url, *, route, owner, validator):
+    """Admit before DNS; remote-DNS account URLs use a closed name policy.
+
+    Custom endpoints (including VPC), IP literals and nonstandard ports are not
+    supported with SOCKS5H. Other modes retain their original public-IP checks.
+    This is NOT arbitrary-URL SSRF protection against a malicious proxy/resolver.
+    """
+    from qoder_transport import _validate
+    from urllib.parse import urlsplit
+    _validate(route, owner)
+    if route.admit:
+        route.admit(route)
+    if route.mode != 'slot' or route.endpoint.scheme != 'socks5h':
+        return validator(url)
+    if owner.kind not in ('account', 'login'):
+        raise EgressError('remote_dns_endpoint_not_allowed')
+    try:
+        if not isinstance(url, str) or any(ord(c) <= 32 or c == '\\' for c in url):
+            raise ValueError()
+        parsed = urlsplit(url)
+        if (parsed.scheme not in ('http', 'https')
+                or parsed.hostname not in REMOTE_DNS_ACCOUNT_HOSTS
+                or parsed.username is not None or parsed.password is not None
+                or parsed.fragment
+                or parsed.port not in (None, 443 if parsed.scheme == 'https' else 80)):
+            raise ValueError()
+    except ValueError:
+        raise EgressError('remote_dns_endpoint_not_allowed') from None
+    return url
+
+
+def admitted_validator(route, validator):
+    """Same route-aware policy on the initial URL and every redirect."""
+    def validate(url):
+        return validate_route_url(url, route=route, owner=route.owner,
+                                  validator=validator)
+    return validate
+
+
 def system_route(purpose, legacy_policy='urllib'):
     if purpose not in ('clock', 'updater', 'model-catalog', 'health-probe',
                        'agent-provider', 'external-web'):
         raise EgressError('unclassified_system_purpose')
     owner = RouteOwner('system', 'gateway', purpose)
     return TransportRoute(owner, 'legacy', legacy_policy=legacy_policy)
+
+
+def system_open(request, *, purpose, timeout=30, legacy_policy='urllib'):
+    """Classified system-only seam preserving the original non-account opener.
+
+    This is deliberately not an account/login compatibility escape hatch.
+    System operations retain their historical environment/OS behavior.
+    """
+    route = system_route(purpose, legacy_policy)
+    if route.legacy_policy == 'env':
+        from qoder_accounts import _opener_for_request
+        return _opener_for_request().open(request, timeout=timeout)
+    import urllib.request
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 class EgressCoordinator:
@@ -100,7 +173,13 @@ class EgressCoordinator:
                                slot_id=sid,
                                generation=slot.generation if slot else None,
                                legacy_policy=legacy_policy)
-        self.operations[op] = (sid, weakref.ref(route))
+        coordinator = weakref.ref(self)
+        def release(_):
+            current = coordinator()
+            if current is not None:
+                with current.lock:
+                    current.operations.pop(op, None)
+        self.operations[op] = (sid, weakref.ref(route, release))
         return route
 
     def account_route(self, account, purpose='account', legacy_policy='env'):
@@ -162,8 +241,9 @@ class EgressCoordinator:
 
     def bind_account(self, uid, egress, expected_revision):
         from qoder_proxy_slots import RevisionConflict
+        from qoder_accounts import _SAVE_LOCK
         binding = binding_from({'egress': egress})
-        with self.lock, self.pool._lock:
+        with self.lock, self.pool._lock, _SAVE_LOCK:
             account = self.pool.get(uid)
             if account is None:
                 raise EgressError('account_missing')

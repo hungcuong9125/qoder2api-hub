@@ -3756,6 +3756,12 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
 <dialog id="rtMemberPicker"><div class="rt-picker-head"><div><h3>添加账号到此层</h3><p>账号只能位于一层。已编排账号可直接拖动或使用卡片菜单移动。</p></div><button class="sec" onclick="document.getElementById('rtMemberPicker').close()" aria-label="关闭账号选择器">×</button></div><input id="rtPickerSearch" type="search" placeholder="搜索账号、分组、UID" oninput="rtRenderPicker()"><div id="rtPickerGroups" class="rt-picker-groups"></div><div id="rtPickerList"></div><div class="rt-picker-footer"><button class="sec" onclick="document.getElementById('rtMemberPicker').close()">取消</button><button onclick="rtCommitPicker()">添加所选账号</button></div></dialog>
 </div>
 <div id="pageAccounts" class="main-page">
+<section aria-label="Proxy slots preview">
+  <h2>Proxy Slots — integration preview</h2>
+  <p>Release review pending. Saved routes apply to integrated account/login operations, not browser OAuth approval or all process traffic.</p>
+  <button type="button" onclick="openProxySlots()">Manage Proxy Slots / account bindings</button>
+  <div id="proxySlotsManager" hidden></div>
+</section>
   <div class="acct-realms">
     <!-- 卡片 1: 国际版 (Global) -->
     <div id="tabIntl" class="realm-card active" onclick="switchViewRealm('intl')">
@@ -4467,6 +4473,9 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
     </div>
     <div class="modal-ft">
       <button class="sec" onclick="closeLogin()">关闭</button>
+      <label>Gateway route <select id="loginEgress" onchange="cancelLoginRequest()"><option value="direct">Direct (no proxy)</option></select></label>
+      <button type="button" onclick="loadLoginProxySlots('login')">Refresh proxy slots</button>
+      <p class="hint">Preview: browser approval uses the browser's own route. Gateway login pins this selection.</p>
       <button id="loginGenerate" onclick="restartLogin()">生成授权链接</button>
     </div>
   </div>
@@ -4497,6 +4506,8 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
     <div class="modal-hd">
       <h2>导入 PAT (Personal Access Token)</h2>
       <button class="modal-x" onclick="closePatImport()" aria-label="关闭">×</button>
+      <label>Gateway route <select id="patEgress"><option value="direct">Direct (no proxy)</option></select></label>
+      <button type="button" onclick="loadLoginProxySlots('pat')">Refresh proxy slots</button>
     </div>
     <div class="modal-bd">
       <p class="hint" style="margin-top:0">
@@ -5002,6 +5013,7 @@ function accountVpcChanged(prefix){
   }
 }
 function openLogin(){
+  loadLoginProxySlots('login');
   const m = document.getElementById('loginModal');
   if(m) m.classList.add('show');
 }
@@ -5024,6 +5036,24 @@ function openLoginModal(){
   if(status) status.textContent = '确认版本和入口后，点击「生成授权链接」。';
 }
 function switchLoginRealm(realm){ accountVpcChanged('login'); }
+function loginProxyBinding(prefix){
+  const value = document.getElementById(prefix + 'Egress')?.value || 'direct';
+  return value === 'direct' ? {mode:'direct'} : {mode:'slot', slotId:value};
+}
+async function loadLoginProxySlots(prefix){
+  const select = document.getElementById(prefix + 'Egress');
+  if(!select) return;
+  try {
+    const data = await getJSON('/api/proxy-slots');
+    const previous = select.value;
+    select.replaceChildren();
+    const add = (value, text) => { const o = document.createElement('option'); o.value=value; o.textContent=text; select.appendChild(o); };
+    add('direct', 'Direct (no proxy)');
+    data.slots.forEach(s => add(s.id, s.name + (s.enabled ? '' : ' (disabled)')));
+    if(previous !== 'direct' && !data.slots.some(s => s.id === previous)) add(previous, 'Unavailable slot (will fail closed)');
+    select.value = previous;
+  } catch(e) { toast('Could not load proxy slots. Existing selection retained.', 'bad'); }
+}
 function restartLogin(){ return triggerLoginForSelectedRealm(); }
 async function triggerLoginForSelectedRealm(){
   const checkedRadio = document.querySelector('input[name="loginRealm"]:checked');
@@ -5040,7 +5070,7 @@ async function triggerLoginForSelectedRealm(){
   try{
     // 冻结本次请求的入口；任何后续变更都会递增代次，迟到响应不得重挂旧链接。
     const vpc = accountVpcValue('login', realm);
-    const request = {platform:'CLI', realm:realm};
+    const request = {platform:'CLI', realm:realm, egress:loginProxyBinding('login')};
     if(realm === 'cn') request.vpc = vpc;
     if(btn){ btn.disabled = true; btn.textContent = '正在生成…'; }
     if(s1Text) s1Text.textContent = '正在申请' + (realm === 'cn' ? '国内版' : '国际版') + '设备授权…';
@@ -6717,6 +6747,23 @@ try {
 } catch(e) {}
 let PANEL_STATUS = {};
 
+async function openProxySlots(){
+  const container = document.getElementById('proxySlotsManager');
+  container.hidden = false;
+  if(!window.QoderProxySlots){ container.textContent = 'Proxy Slots asset unavailable.'; return; }
+  if(window.proxySlotsManager){ await window.proxySlotsManager.refresh(); return; }
+  window.proxySlotsManager = window.QoderProxySlots.mount(container, {request: async (path, {method, body}) => {
+    const response = await fetch(path, {
+      method, cache:'no-store', credentials:'same-origin',
+      headers:authHeaders(body === undefined ? {} : {'Content-Type':'application/json'}),
+      body:body === undefined ? undefined : JSON.stringify(body)
+    });
+    await throwPanelAuthError(response);
+    if(!response.ok) throw new Error('Proxy Slots request failed');
+    return response.json();
+  }});
+}
+
 function authHeaders(base){
   const h = Object.assign({}, base || {});
   if(PANEL_TOKEN) h['X-Panel-Token'] = PANEL_TOKEN;
@@ -7677,6 +7724,7 @@ async function doImportDesktop(btn, path, realm){
 
 /* ---------------------------- PAT 导入弹窗 ---------------------------- */
 function openPatImport(){
+  loadLoginProxySlots('pat');
   const m = document.getElementById('patModal');
   const body = document.getElementById('patBody');
   if(body) body.innerHTML = '';
@@ -7710,7 +7758,7 @@ async function doImportPat(btn){
   if(btn){ btn.disabled = true; btn.textContent = '导入中...'; }
   if(body) body.innerHTML = '<p class="hint">正在交换 jobToken 并拉取账号身份…</p>';
   try{
-    const request = {pat:pat, realm:realm};
+    const request = {pat:pat, realm:realm, egress:loginProxyBinding('pat')};
     if(realm === 'cn') request.vpc = accountVpcValue('pat', realm);
     const r = await postJSON('/accounts/import-pat', request);
     const a = (r.imported || [])[0] || {};
@@ -10352,5 +10400,6 @@ function renderStats(d){
 }
 </script>
 
+<script src="/proxy-slots.js"></script>
 </body>
 </html>

@@ -33,9 +33,11 @@ _q2 = {"userQuota": {"total": 1000, "used": 800, "remaining": 200},
 _q3 = {"userQuota": {"total": 1000, "used": 900, "remaining": 100},
        "addOnQuota": {"total": 0, "used": 0, "remaining": 0},
        "isQuotaExceeded": False}
-_real = A.http_json
+# This is a credit-delta unit test, not a transport test. Stub the new account
+# seam; canonical registry and real sockets are covered by test_account_json_routing.
+_real = A.Account._http_json
 _payload = {"v": _q1}
-A.http_json = lambda *a, **k: dict(_payload["v"])
+A.Account._http_json = lambda *a, **k: dict(_payload["v"])
 try:
     _a2 = A.Account({"uid": "u-ck-2", "realm": "cn", "accessToken": "t"})
     _a2.fetch_credits()
@@ -55,7 +57,7 @@ try:
     check("余额不变时不覆盖上次变化值", _a2.last_credits_delta == -100,
           _a2.last_credits_delta)
 finally:
-    A.http_json = _real
+    A.Account._http_json = _real
 
 _round = A.Account({"uid": "u-ck-3", "realm": "cn", "accessToken": "t",
                     "lastCreditsDelta": 100, "lastCreditsDeltaAt": 1700000000})

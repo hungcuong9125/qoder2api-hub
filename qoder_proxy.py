@@ -460,6 +460,8 @@ MANAGEMENT_PATH_PREFIXES = ("/v1/usage", "/usage", "/accounts", "/settings",
 def cors_origin_allowed(path):
     """True when the OpenAI-style API path should advertise CORS."""
     path = (path or "").split("?")[0]
+    if path.startswith('/api/proxy-slots'):
+        return False
     if path.startswith(MANAGEMENT_PATH_PREFIXES):
         return False
     return path.startswith(CORS_PATH_PREFIXES)
@@ -3296,6 +3298,14 @@ def read_dynamic_models(realm=None):
     account = POOL.pick(realm=r) if POOL else None
     if account is None:
         return []
+    from qoder_egress import account_snapshot, admitted_validator, EgressError
+    from qoder_proxy_slots import SlotStoreError
+    from qoder_transport import open_url, TransportError
+    try:
+        egress = account_snapshot(POOL, account, 'models')
+        validate_target = admitted_validator(egress, validate_public_http_url)
+    except (EgressError, SlotStoreError):
+        return []
     # 签名以 qoder_encode("{}") 作为 body 参与 MD5；请求同样携带该 body。
     sign_body = qoder_encode(b"{}")
     payload = None
@@ -3305,16 +3315,19 @@ def read_dynamic_models(realm=None):
             sess = SESSIONS.get(account)
             headers = sess.headers(sign_body, raw_url, model_key="", sse=False,
                                    accept="application/json")
-            url = validate_public_http_url(raw_url)
+            url = validate_target(raw_url)
             req = urllib.request.Request(url, data=sign_body.encode("utf-8"),
                                          method="GET", headers=headers)
-            opener = (qoder_accounts._opener_for_request().open
-                      if qoder_accounts.account_realm_config(account).get("vpc_instance")
-                      else urllib.request.urlopen)
-            with opener(req, timeout=15) as resp:
+            with open_url(req, route=egress, owner=egress.owner, timeout=15,
+                          follow_redirects=False, validate_url=validate_target) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             break
         except Exception as exc:
+            if isinstance(exc, (EgressError, SlotStoreError, TransportError)):
+                log('model discovery blocked: %s' % exc.code)
+                break
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             log("model discovery failed on %s: %s" % (host, exc))
     if payload is None:
         return []
@@ -4250,7 +4263,8 @@ def check_for_update(force=False):
             "Accept": "application/vnd.github+json",
             "User-Agent": "qoder-proxy-update-check",
         })
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        from qoder_egress import system_open
+        with system_open(req, purpose='updater', timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         tag = str(data.get("tag_name") or "").strip()
         info.update({
@@ -9358,6 +9372,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         避免网络恢复后全池仍被熔断锁死
     全部账号失败后抛 RateLimited 或最后一个错误。
     """
+    from qoder_egress import account_snapshot, admitted_validator, EgressError
+    from qoder_proxy_slots import SlotStoreError
+    from qoder_transport import open_url, TransportError
     if usage_ctx is None:
         usage_ctx = {}
     model = str(payload.get("model") or "")
@@ -9495,6 +9512,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 POOL.affinity.unbind(session_key)
             continue
         tried.add(account.uid)
+        try:
+            egress = account_snapshot(POOL, account, 'chat')
+            validate_target = admitted_validator(egress, validate_public_http_url)
+        except (EgressError, SlotStoreError) as exc:
+            last_error = exc
+            continue  # another account must acquire its own route; no credential penalty
         # 身份相关的 aliyun_user_type 需要真实账号
         body_obj["aliyun_user_type"] = account.user_type or \
             qoder_sign.DEFAULT_USER_TYPE
@@ -9532,21 +9555,20 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 sess = SESSIONS.get(account)
                 headers = sess.headers(encoded, raw_url, model_key=model_key,
                                        sse=True)
-                chat_url = validate_public_http_url(raw_url)
+                chat_url = validate_target(raw_url)
                 req = urllib.request.Request(chat_url,
                                              data=encoded.encode("utf-8"),
                                              method="POST", headers=headers)
-                if qoder_accounts.is_configured_vpc_host(
-                        urllib.parse.urlsplit(chat_url).hostname):
-                    resp = qoder_accounts._opener_for_request().open(req, timeout=600)
-                else:
-                    resp = urllib.request.urlopen(req, timeout=600)
+                resp = open_url(req, route=egress, owner=egress.owner, timeout=600,
+                                follow_redirects=False, validate_url=validate_target)
                 break
             except urllib.error.HTTPError as exc:
                 try:
                     detail = exc.read(600).decode("utf-8", "replace")
                 except Exception:
                     detail = ""
+                finally:
+                    exc.close()
                 # 错误体只能读一次：把已读详情挂到异常上，处理器二次 read
                 # 会拿到残缺/空内容，统一从 qoder_detail 取。
                 try:
@@ -9643,6 +9665,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     time.sleep(backoff)
                     continue
                 break
+            except (EgressError, SlotStoreError, TransportError):
+                # Never feed route failures into credential penalties, host retries,
+                # or account replay. In particular delivery may already be uncertain.
+                _team_release(account, _team_lease)
+                _team_lease = None
+                raise
             except Exception as exc:
                 if usage_ctx.get("_queue_probe_once"):
                     _team_release(account, _team_lease)
@@ -9811,7 +9839,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                                    cooldown=60, single_account=(total <= 1))
                 last_error = exc
                 continue
-            raise
+            raise exc
         else:
             if session_key and POOL:
                 POOL.affinity.unbind(session_key)
@@ -12016,6 +12044,8 @@ class Handler(BaseHTTPRequestHandler):
         Model listings stay reachable with the API key alone so that plain
         OpenAI clients can keep discovering models.
         """
+        if path.startswith('/api/proxy-slots'):
+            return True
         if path.startswith("/admin"):
             return True
         if path.startswith("/accounts"):
@@ -12038,7 +12068,25 @@ class Handler(BaseHTTPRequestHandler):
             return path != "/agents/cli"
         return False
 
+    def _proxy_slots_request(self):
+        from qoder_proxy_slots_gateway import dispatch
+        return dispatch(self, POOL)
+
+    def do_PATCH(self):
+        if urlparse(self.path).path.startswith('/api/proxy-slots'):
+            return self._proxy_slots_request()
+        self.close_connection = True
+        return self._error(405, 'method not allowed')
+
+    def do_DELETE(self):
+        if urlparse(self.path).path.startswith('/api/proxy-slots'):
+            return self._proxy_slots_request()
+        self.close_connection = True
+        return self._error(405, 'method not allowed')
+
     def do_OPTIONS(self):
+        if urlparse(self.path).path.startswith('/api/proxy-slots'):
+            return self._proxy_slots_request()
         self.send_response(204)
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -12063,6 +12111,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path.startswith('/api/proxy-slots'):
+            return self._proxy_slots_request()
+        if path == '/proxy-slots.js':
+            from qoder_proxy_slots_gateway import serve_asset
+            return serve_asset(self)
         if self._is_panel_route(path) and not self._panel_ok():
             return self._error(401, "panel password required",
                                "invalid_request_error")
@@ -13751,7 +13804,7 @@ class Handler(BaseHTTPRequestHandler):
                 target_realm = "cn"
             try:
                 started = POOL.start_login(realm=target_realm,
-                                           platform=platform, vpc=payload.get("vpc"))
+                                           platform=platform, vpc=payload.get("vpc"), egress=payload.get('egress'))
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
             except Exception as exc:
@@ -13768,9 +13821,9 @@ class Handler(BaseHTTPRequestHandler):
             if realm not in ("intl", "cn"):
                 realm = "cn"
             try:
-                account = POOL.import_pat(pat, realm=realm, vpc=payload.get("vpc"))
+                account = POOL.import_pat(pat, realm=realm, vpc=payload.get("vpc"), egress=payload.get('egress'))
             except Exception as exc:
-                return self._error(400, "PAT import failed: %s" % exc)
+                return self._error(400, "PAT import failed; verify route and existing account binding")
             log("imported PAT account %s (realm=%s)"
                 % (account.uid[:8], realm))
             return self._json(200, {"imported": [account.public()],
@@ -14477,7 +14530,8 @@ class Handler(BaseHTTPRequestHandler):
                         return fail(403, "pending web tool account is no longer available")
                 realm = account.realm
                 self.realm_used = realm
-                tool_account = copy.copy(account)
+                # Official tools pin credentials with the canonical route in run_tool.
+                tool_account = account
                 if resume.account_identity(tool_account) != resume.identity:
                     return fail(409, "pending web tool account credentials changed")
                 for index, block in enumerate(resume.blocks):
@@ -15072,6 +15126,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, result)
 
     def do_POST(self):
+        if urlparse(self.path).path.startswith('/api/proxy-slots'):
+            return self._proxy_slots_request()
         try:
             return self._do_POST()
         finally:
@@ -15789,11 +15845,7 @@ def _write_local_account_backup(accounts_dir, destination):
         raise ValueError("backup destination must be outside the account directory")
     if not os.path.isdir(base):
         raise ValueError("account directory does not exist")
-    failures = []
-    accounts = qoder_accounts.AccountPool(base, log=failures.append).load()
-    if failures:
-        raise OSError("some account files could not be read; no backup written")
-    doc = qoder_accounts.build_export_document(accounts, include_secrets=True)
+    doc = qoder_accounts.local_backup_snapshot(base)
     body = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
@@ -15849,10 +15901,21 @@ def main():
                     help="input format for --import-local-credential (default: cli)")
     ap.add_argument("--credential-realm", choices=("cn", "intl"), default=None,
                     help="required input realm for --import-local-credential")
+    ap.add_argument('--isolated-smoke', action='store_true',
+                    help='loopback acceptance instance: explicit private directories; '
+                         'no startup account discovery, model warmup or background workers')
     ap.add_argument("--pid-file", default=None,
                     help="write the server PID to this file (stop.bat uses it; "
                          "removed on exit)")
     args = ap.parse_args()
+    if args.isolated_smoke:
+        if (args.host != '127.0.0.1' or args.lan or not args.accounts_dir
+                or not args.usage_dir or not os.environ.get('QD_LOG_DIR')
+                or os.path.realpath(args.accounts_dir) == os.path.realpath(ACCOUNTS_DIR)
+                or args.set_panel_password or args.backup_accounts is not None
+                or args.import_local_credential is not None):
+            ap.error('--isolated-smoke requires loopback, separate --accounts-dir, '
+                     '--usage-dir and QD_LOG_DIR; no offline commands')
     if args.accounts_dir:
         ACCOUNTS_DIR = os.path.abspath(args.accounts_dir)
     if args.import_local_credential is None and (args.credential_realm or args.credential_format):
@@ -15938,7 +16001,8 @@ def main():
             url = "http://%s:%d/health" % (
                 "127.0.0.1" if args.host == "0.0.0.0" else args.host,
                 args.port)
-            with urllib.request.urlopen(url, timeout=timeout) as probe:
+            from qoder_egress import system_open
+            with system_open(url, purpose='health-probe', timeout=timeout) as probe:
                 return json.loads(probe.read().decode("utf-8"))
         except Exception:
             return None
@@ -16018,8 +16082,9 @@ def main():
     # task-61：把设置里的护栏阈值 + free 名单**同批**推给池（R3）；阈值全 0 时
     # 不产生任何副作用，任一 > 0 则惰性启动后台上新线程（G1 的恢复路径）。
     try:
-        POOL.apply_settings(limits_data=qoder_settings.limits_data(ACCOUNTS_DIR),
-                            free_models=free_model_names(CURRENT_REALM))
+        if not args.isolated_smoke:
+            POOL.apply_settings(limits_data=qoder_settings.limits_data(ACCOUNTS_DIR),
+                                free_models=free_model_names(CURRENT_REALM))
     except Exception as exc:
         log("quota limits apply failed at startup: %s" % exc, level="WARN")
     # issue #43：余额刷新与护栏**解耦**——护栏阈值全 0 时也要能刷新「用过的号」。
@@ -16028,9 +16093,11 @@ def main():
     try:
         CREDITS_USAGE_REFRESHER = qoder_accounts.CreditsUsageRefresher(
             POOL, log=log)
-        CREDITS_USAGE_REFRESHER.start()
-        log("credits usage refresher started (interval=%ds)"
-            % CREDITS_USAGE_REFRESHER.interval_seconds, tag="credits")
+        if not args.isolated_smoke:
+            CREDITS_USAGE_REFRESHER.start()
+        log("credits usage refresher %s (interval=%ds)"
+            % ('disabled for isolated smoke' if args.isolated_smoke else 'started',
+               CREDITS_USAGE_REFRESHER.interval_seconds), tag="credits")
     except Exception as exc:
         CREDITS_USAGE_REFRESHER = None
         log("credits usage refresher failed to start: %s" % exc, level="WARN")
@@ -16049,7 +16116,7 @@ def main():
     # issue #64：容器/部署自检——时钟漂移会让 COSY 签名直接 401，
     # 账户目录不可写会让设备身份无法持久（重建即换设备）。
     try:
-        _skew = _measure_clock_skew()
+        _skew = None if args.isolated_smoke else _measure_clock_skew()
         _env = env_report()
         log("env: container=%s proxy=%s accounts_writable=%s identity_cached=%s "
             "clock_skew=%ss traffic_guard=%s"
@@ -16069,9 +16136,13 @@ def main():
         pass
     from qoder_scheduler import Scheduler
     SCHEDULER = Scheduler(POOL)
-    SCHEDULER.start()
+    if args.isolated_smoke:
+        SCHEDULER.enabled = False
+        log('isolated smoke: background workers, startup discovery and model warmup OFF')
+    else:
+        SCHEDULER.start()
 
-    if not POOL.accounts:
+    if not POOL.accounts and not args.isolated_smoke:
         # 永不静默采用本机客户端登录：先报告扫描结果，由用户在看板确认导入。
         try:
             detected = qoder_accounts.scan_desktop_credentials()
@@ -16212,10 +16283,11 @@ def main():
 
     _warm = threading.Thread(target=_warm_models, name="qd-models-warm",
                              daemon=True)
-    _warm.start()
+    if not args.isolated_smoke:
+        _warm.start()
     # 缓存保温线程（可选，默认关闭）：会话闲置超过上游缓存 TTL 前用同
     # payload 发一个 max_tokens=1 的最小请求续期，避免闲置后首发全量重写。
-    if qoder_keepalive.enabled():
+    if not args.isolated_smoke and qoder_keepalive.enabled():
         qoder_keepalive.configure(_keepalive_send)
         qoder_keepalive.start_loop()
         log("cache keepalive on: interval=%ss max_age=%ss max_convs=%s"
