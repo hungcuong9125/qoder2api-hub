@@ -81,14 +81,17 @@
       const scheme = select('Protocol', ['http','socks5','socks5h'].map(x => [x,x]), form);
       const host = input('Host (no credentials)', form); host.required = true; host.maxLength = 253;
       const port = input('Port', form, 'number'); port.min = '1'; port.max = '65535'; port.required = true;
-      node('p', s ? 'Username / password optional. Leave both blank to keep saved authentication.' : 'Username / password optional. Leave blank for a proxy without authentication.', form);
+
       const username = input('Username', form); username.maxLength = 4096;
       const password = input('Password', form, 'password'); password.maxLength = 4096; password.autocomplete = 'new-password';
       const clear = s ? input('Remove saved username / password', form, 'checkbox') : null;
       if (s) { name.value = s.name; scheme.value = s.endpoint.scheme; host.value = s.endpoint.host; port.value = s.endpoint.port; }
       if (clear) clear.addEventListener('change', () => { username.value = ''; password.value = ''; username.disabled = password.disabled = clear.checked; });
-      const save = node('button', 'Save', form); save.type = 'submit';
-      button('Cancel', form, () => { username.value = ''; password.value = ''; editor.replaceChildren(); });
+      const actions = node('div', undefined, form); actions.className = 'ps-editor-actions';
+      const save = node('button', 'Save', actions); save.type = 'submit';
+      let checkAfterSave = false;
+      button('Save & check proxy', actions, () => { if (form.reportValidity()) { checkAfterSave = true; form.requestSubmit(); } });
+      button('Cancel', actions, () => { username.value = ''; password.value = ''; editor.replaceChildren(); });
       form.addEventListener('submit', async event => {
         event.preventDefault();
         const authAction = clear && clear.checked ? 'clear' : (username.value || password.value ? 'replace' : (s ? 'preserve' : 'clear'));
@@ -104,7 +107,17 @@
         body = null;
         const result = await pending;
         save.disabled = false;
-        if (result) { editor.replaceChildren(); await refresh(); }
+        if (result) {
+          editor.replaceChildren(); await refresh();
+          if (checkAfterSave) {
+            const saved = s || (result.slots || []).find(item => item.name === name.value && item.endpoint.host === host.value && Number(item.endpoint.port) === Number(port.value));
+            if (saved) {
+              const checked = await call(BASE + '/' + saved.id + '/test', 'POST', {revision});
+              if (checked) status.textContent = checked.ok ? 'Cloudflare reachable through this proxy.' : 'Connection probe failed; no direct fallback.';
+            } else status.textContent = 'Saved. Use Check proxy in the slot list.';
+          }
+        }
+        checkAfterSave = false;
       });
     }
     async function refresh() {
