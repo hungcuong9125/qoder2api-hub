@@ -29,17 +29,23 @@
       return el;
     };
     container.replaceChildren();
-    node('h3', 'Proxy slots', container);
-    node('p', 'INTEGRATION PREVIEW — release review pending. Account and gateway login routes are wired; this is not OS-wide traffic isolation. Browser OAuth approval uses the browser connection. Shared slots do not guarantee unique IPs. Disabling prevents new admissions, not already-open streams. HTTP proxy authentication is unencrypted on the proxy leg.', container);
+    container.className = 'ps-manager';
+    const heading = node('h3', 'Proxy slots', container);
+    heading.className = 'ps-heading';
+    const notes = node('details', undefined, container);
+    node('summary', 'Integration preview · Giới hạn & lưu ý bảo mật', notes);
+    node('p', 'INTEGRATION PREVIEW — release review pending. Account and gateway login routes are wired; this is not OS-wide traffic isolation. Browser OAuth approval uses the browser connection. Shared slots do not guarantee unique IPs. Disabling prevents new admissions, not already-open streams. HTTP proxy authentication is unencrypted on the proxy leg.', notes);
     const status = node('p', '', container);
     const list = node('div', undefined, container);
     const editor = node('div', undefined, container);
     const routes = node('div', undefined, container);
-    const mode = select('Saved account route (preview)', [['direct','No proxy (Direct)'],['slot','Proxy slot']], routes);
-    const slot = select('Slot', [], routes);
+    routes.className = 'ps-binding';
+    node('h3', 'Account binding', routes);
     const uid = select('Account', [], routes);
+    const mode = select('Route', [['direct','No proxy (Direct)'],['slot','Proxy slot']], routes);
+    const slot = select('Slot', [], routes);
     let accounts = [];
-    const accountStatus = node('p', '', routes);
+    const accountStatus = node('p', '', routes); accountStatus.className = 'ps-saved';
     const chooseAccount = () => {
       const account = accounts.find(a => a.uid === uid.value);
       const binding = account && account.egress;
@@ -104,11 +110,15 @@
       if (!data || !Array.isArray(data.slots)) return;
       revision = data.revision;
       const previous = slot.value;
+      heading.textContent = 'Proxy slots (' + data.slots.length + ')';
       list.replaceChildren(); slot.replaceChildren();
       data.slots.forEach(s => {
         const option = node('option', s.name + (s.enabled ? '' : ' (disabled)'), slot); option.value = s.id;
         const row = node('div', undefined, list);
-        node('span', s.name + ' — ' + s.endpoint.scheme + '://' + s.endpoint.host + ':' + s.endpoint.port + ' — bindings: ' + (s.bindingCount === null ? 'unknown' : s.bindingCount) + (s.enabled ? ' — enabled ' : ' — disabled '), row);
+        row.className = 'ps-row';
+        node('strong', s.name, row);
+        node('span', s.endpoint.scheme.toUpperCase() + ' · ' + s.endpoint.host + ':' + s.endpoint.port, row);
+        node('span', s.enabled ? 'Enabled' : 'Disabled', row);
         button('Edit', row, () => edit(s));
         button(s.enabled ? 'Disable' : 'Enable', row, async () => {
           if (s.enabled && !window.confirm('Disable for all bindings? Already admitted connections may continue.')) return;
@@ -131,8 +141,12 @@
       if (accounts.some(a => a.uid === previousUid)) uid.value = previousUid;
       chooseAccount();
     }
-    button('New slot', container, () => edit(null));
-    button('Refresh', container, refresh);
+    const toolbar = node('div', undefined, container); toolbar.className = 'ps-toolbar';
+    toolbar.appendChild(heading);
+    button('New slot', toolbar, () => edit(null));
+    button('Refresh', toolbar, refresh);
+    container.appendChild(routes); container.appendChild(status); container.appendChild(toolbar);
+    container.appendChild(list); container.appendChild(editor); container.appendChild(notes);
     refresh();
     return {getLoginRoute, refresh, destroy() { container.replaceChildren(); }};
   }

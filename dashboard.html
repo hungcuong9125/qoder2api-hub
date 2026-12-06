@@ -896,6 +896,26 @@ button,button.sec,.key-action-btn{border-radius:var(--r-sm);box-shadow:none}butt
 
 .log-ts,.log-empty{color:var(--dim)}.log-msg{color:var(--fg)}.log-lvl.lvl-INFO{color:var(--accent);background:var(--accent-soft)}.log-lvl.lvl-WARN,.log-tag.tag-tasks{color:var(--warn);background:var(--warn-soft)}.log-lvl.lvl-ERROR,.log-tag.tag-auth{color:var(--bad);background:var(--bad-soft)}.log-lvl.lvl-DEBUG,.log-tag,.log-tag.tag-system{color:var(--dim);background:var(--panel3)}.log-tag.tag-chat,.log-tag.tag-accounts{color:var(--accent);background:var(--accent-soft)}.log-tag.tag-scheduler{color:var(--accent2);background:var(--accent2-soft)}.log-line:hover{background:var(--panel3)}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+
+/* Compact account proxy extension; scoped to avoid changing the account cards. */
+.ps-manager {border-top:1px solid var(--border,#d8d8d8);margin-top:18px;padding-top:18px}
+.ps-binding {display:grid;grid-template-columns:minmax(180px,1.2fr) minmax(140px,.9fr) minmax(180px,1.3fr) auto;gap:12px 16px;align-items:end}
+.ps-binding h3 {grid-column:1/-1;margin:0}
+.ps-binding label,.ps-manager form label {display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--dim)}
+.ps-binding input,.ps-binding select {width:100%;min-width:0;box-sizing:border-box}
+.ps-binding .ps-saved {grid-column:1/-1;grid-row:3;margin:0;font-size:12px;color:var(--dim)}
+.ps-toolbar {display:flex;align-items:center;gap:8px;border-top:1px solid var(--border,#d8d8d8);padding-top:12px;margin:16px 0 12px}
+.ps-toolbar h3 {flex:1;margin:0}
+.ps-row {display:grid;grid-template-columns:minmax(130px,1fr) minmax(180px,2fr) minmax(70px,.7fr) auto auto auto auto;gap:14px;align-items:center;border:1px solid var(--border,#d8d8d8);border-radius:8px;padding:10px 14px;margin:6px 0;font-size:13px}
+.ps-row span {color:var(--dim);overflow-wrap:anywhere}
+.ps-row button {background:none!important;border:0!important;box-shadow:none!important;color:var(--fg)!important;padding:2px!important;min-height:0;font-size:13px;cursor:pointer}
+.ps-row button:hover {text-decoration:underline}
+.ps-row button:focus-visible {outline:2px solid var(--accent2);outline-offset:3px}
+.ps-manager details {margin-top:22px;color:var(--dim);font-size:12px}
+.ps-manager form {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:16px;border:1px solid var(--border,#d8d8d8);border-radius:8px;margin-top:12px}
+@media(max-width:800px){.ps-binding{grid-template-columns:1fr 1fr}.ps-binding .ps-saved{grid-row:auto}.ps-row{grid-template-columns:1fr 1fr}.ps-row strong{grid-column:1/-1}}
+@media(max-width:480px){.ps-binding,.ps-manager form{grid-template-columns:1fr}.ps-toolbar{flex-wrap:wrap}}
+
 </style>
 <script>
 /* 主题初始化：在 <body> 解析前运行（wb 同款）——内联且零依赖是有意的，
