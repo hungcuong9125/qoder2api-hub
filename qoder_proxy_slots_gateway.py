@@ -1,5 +1,6 @@
 """Panel adapter and credential-free probe; release review is still pending."""
 import os
+import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -38,7 +39,16 @@ def probe(snapshot, *, target, follow_redirects, timeout, admit):
     try:
         with open_url(Request(TARGET, method='GET'), route=route, owner=owner,
                       timeout=timeout, follow_redirects=False) as response:
-            return 200 <= response.status < 300
+            if not 200 <= response.status < 300:
+                return False
+            raw = response.read(16385)
+            if len(raw) > 16384:
+                return False
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return False
+            return {'ok': True, 'info': {key: str(data[key])[:200] for key in
+                ('ip_address', 'region', 'country') if data.get(key) is not None}}
     except HTTPError as exc:
         # A redirect from the fixed HTTPS target proves transport reachability.
         # Do not follow it: the probe must never contact a different destination.

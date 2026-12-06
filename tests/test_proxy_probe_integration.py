@@ -29,7 +29,7 @@ class ProbeIntegration(unittest.TestCase):
             self.assertEqual(kw['route'].endpoint.password, 'synthetic-secret')
             self.assertEqual(kw['route'].slot_id, self.slot.id)
             kw['route'].admit(kw['route'])
-            yield mock.Mock(status=200)
+            yield mock.Mock(status=200, read=mock.Mock(return_value=b'{"ip_address":"192.0.2.1","region":"Test region","country":"VN"}'))
         with mock.patch.object(T, 'open_url', side_effect=transport) as network:
             path = BASE+'/'+self.slot.id+'/test'
             result = self.api.dispatch('POST', path, {'revision':self.store.revision}, authorized=True)
@@ -45,7 +45,7 @@ class ProbeIntegration(unittest.TestCase):
             self.assertEqual(kw['route'].endpoint.host, '127.0.0.1')
             self.assertEqual(kw['route'].endpoint.password, 'draft-secret')
             kw['route'].admit(kw['route'])
-            yield mock.Mock(status=200)
+            yield mock.Mock(status=200, read=mock.Mock(return_value=b'{"ip_address":"192.0.2.1","region":"Test region","country":"VN"}'))
         with mock.patch.object(T, 'open_url', side_effect=transport) as network:
             result = self.api.dispatch('POST', BASE+'/test', {
                 'endpoint': {'scheme':'http','host':'127.0.0.1','port':1080},

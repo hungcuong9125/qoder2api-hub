@@ -25,7 +25,7 @@ const flush = async()=>{for(let i=0;i<5;i++) await Promise.resolve();};
  assert(!all().some(e=>e.tag==='img'));
  await button('Check proxy').events.click();
  assert(calls.some(c=>c.path.endsWith('/slot1/test') && c.body.revision===3));
- assert(all().some(e=>e.textContent.includes('This does not verify your Qoder account')));
+ assert(all().some(e=>e.textContent.includes('Proxy reachable')));
  await button('Bind account').events.click();
  const binding=calls.find(c=>c.path.endsWith('/bind'));
  assert.equal(binding.body.accountRevision,7); assert.equal(binding.body.uid,'fixture'); assert.equal(binding.body.egress.slotId,'slot1');

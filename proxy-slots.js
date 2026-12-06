@@ -35,7 +35,14 @@
     const notes = node('details', undefined, container);
     node('summary', 'Integration preview · Security notes', notes);
     node('p', 'INTEGRATION PREVIEW — release review pending. Account and gateway login routes are wired; this is not OS-wide traffic isolation. Browser OAuth approval uses the browser connection. Shared slots do not guarantee unique IPs. Disabling prevents new admissions, not already-open streams. HTTP proxy authentication is unencrypted on the proxy leg.', notes);
-    const status = node('p', '', container);
+    const status = node('div', '', container);
+    status.className = 'ps-status'; status.hidden = true;
+    status.setAttribute && status.setAttribute('role', 'status');
+    const notify = (text, ok = false) => { status.hidden = false; status.className = 'ps-status ' + (ok ? 'ps-success' : 'ps-error'); status.textContent = text; };
+    const showProbe = result => {
+      const info = result.info || {};
+      notify(result.ok ? 'Proxy reachable · IP: ' + (info.ip_address || 'Unavailable') + ' · Region: ' + (info.region || 'Unavailable') + ' · Country: ' + (info.country || 'Unavailable') : 'Connection probe failed; no direct fallback.', !!result.ok);
+    };
     const list = node('div', undefined, container);
     const editor = node('div', undefined, container);
     const routes = node('div', undefined, container);
@@ -63,13 +70,13 @@
       try {
         const result = await request(path, {method, body});
         if (!result || result.error) throw new Error('request');
-        if (method !== 'GET') status.textContent = 'Saved / completed. Integration preview; release review pending.';
+        if (method !== 'GET') notify('Saved / completed.', true);
         return result;
-      } catch (_) { status.textContent = 'Request failed. Refresh and check revisions, policy and required confirmations.'; return null; }
+      } catch (_) { notify('Request failed. Refresh and check revisions, policy and required confirmations.'); return null; }
     };
     button('Bind account', routes, async () => {
       const account = accounts.find(a => a.uid === uid.value);
-      if (!account || (mode.value === 'slot' && !slot.value)) { status.textContent = 'Select an account and a valid slot.'; return; }
+      if (!account || (mode.value === 'slot' && !slot.value)) { notify('Select an account and a valid slot.'); return; }
       const result = await call(BASE + '/bind', 'POST', {uid: account.uid, accountRevision: account.egressRevision, egress: getLoginRoute()});
       if (result) await refresh();
     });
@@ -84,13 +91,40 @@
 
       const username = input('Username', form); username.maxLength = 4096;
       const password = input('Password', form, 'password'); password.maxLength = 4096; password.autocomplete = 'new-password';
+      const parseHost = () => {
+        const value = host.value.trim();
+        if (!value || (!value.includes(':') && !value.includes('@'))) return true;
+        try {
+          let parsedHost, parsedPort, user, pass;
+          if (value.includes('@') || value.includes('://')) {
+            const u = new URL(value.includes('://') ? value : scheme.value + '://' + value);
+            if (!['http:', 'socks5:', 'socks5h:'].includes(u.protocol) || (u.pathname && u.pathname !== '/') || u.search || u.hash) throw Error();
+            parsedHost = u.hostname; parsedPort = u.port;
+            scheme.value = u.protocol.slice(0, -1);
+            if (u.username || u.password) { user = decodeURIComponent(u.username); pass = decodeURIComponent(u.password); }
+          } else {
+            const parts = value.split(':');
+            if (parts.length === 2) [parsedHost, parsedPort] = parts;
+            else if (parts.length >= 4 && /^\d+$/.test(parts[1])) {
+              parsedHost = parts[0]; parsedPort = parts[1]; user = parts[2]; pass = parts.slice(3).join(':');
+            } else if (parts.length === 4 && /^\d+$/.test(parts[3])) {
+              [user, pass, parsedHost, parsedPort] = parts;
+            } else throw Error();
+          }
+          if (!parsedHost || !/^\d+$/.test(parsedPort) || +parsedPort < 1 || +parsedPort > 65535) throw Error();
+          host.value = parsedHost; port.value = parsedPort;
+          if (user !== undefined) { username.value = user; password.value = pass; }
+          return true;
+        } catch (_) { notify('Invalid proxy format. Use host:port or username:password@host:port.'); return false; }
+      };
+      host.addEventListener('change', parseHost);
       const clear = s ? input('Remove saved username / password', form, 'checkbox') : null;
       if (s) { name.value = s.name; scheme.value = s.endpoint.scheme; host.value = s.endpoint.host; port.value = s.endpoint.port; }
       if (clear) clear.addEventListener('change', () => { username.value = ''; password.value = ''; username.disabled = password.disabled = clear.checked; });
       const actions = node('div', undefined, form); actions.className = 'ps-editor-actions';
       const save = node('button', 'Save', actions); save.type = 'submit';
       const check = button('Check proxy', actions, async () => {
-        if (!host.reportValidity() || !port.reportValidity()) return;
+        if (!parseHost() || !host.reportValidity() || !port.reportValidity()) return;
         const body = {endpoint: {scheme: scheme.value, host: host.value, port: Number(port.value)}};
         if (username.value || password.value) body.auth = {username: username.value, password: password.value};
         else if (clear && clear.checked) body.auth = null;
@@ -98,13 +132,14 @@
         check.disabled = true;
         try {
           const result = await call(BASE + '/test', 'POST', body);
-          if (result) status.textContent = result.ok ? 'Cloudflare reachable through this proxy. No changes saved.' : 'Connection probe failed; no direct fallback. No changes saved.';
+          if (result) showProbe(result);
         } finally { setTimeout(() => { check.disabled = false; }, 5000); }
       });
       check.className = 'ps-check-draft';
       button('Cancel', actions, () => { username.value = ''; password.value = ''; editor.replaceChildren(); });
       form.addEventListener('submit', async event => {
         event.preventDefault();
+        if (!parseHost()) return;
         const authAction = clear && clear.checked ? 'clear' : (username.value || password.value ? 'replace' : (s ? 'preserve' : 'clear'));
         const endpoint = {scheme: scheme.value, host: host.value, port: Number(port.value)};
         const endpointChanged = s && (endpoint.scheme !== s.endpoint.scheme || endpoint.host !== s.endpoint.host || endpoint.port !== s.endpoint.port);
@@ -146,7 +181,7 @@
         });
         button('Check proxy', row, async () => {
           const result = await call(BASE + '/' + s.id + '/test', 'POST', {revision});
-          if (result) status.textContent = result.ok ? 'Cloudflare reachable through this proxy. This does not verify your Qoder account.' : 'Connection probe failed; no direct fallback.';
+          if (result) showProbe(result);
         });
       });
       if (Array.from(slot.options).some(o => o.value === previous)) slot.value = previous;
@@ -161,8 +196,8 @@
     toolbar.appendChild(heading);
     button('New slot', toolbar, () => edit(null));
     button('Refresh', toolbar, refresh);
-    container.appendChild(routes); container.appendChild(status); container.appendChild(toolbar);
-    container.appendChild(list); container.appendChild(editor); container.appendChild(notes);
+    container.appendChild(routes); container.appendChild(toolbar);
+    container.appendChild(list); container.appendChild(editor); container.appendChild(status); container.appendChild(notes);
     refresh();
     return {getLoginRoute, refresh, destroy() { container.replaceChildren(); }};
   }

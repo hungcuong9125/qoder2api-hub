@@ -110,8 +110,9 @@ class ProxySlotsAdmin:
                     if self.endpoint_policy(endpoint) is not True:
                         raise SlotStoreError('invalid_endpoint')
                 admit()
-                ok = self.probe(snapshot, target=TARGET, follow_redirects=False, timeout=10, admit=admit) is True
-                return 200, {'ok': ok, 'code': 'reachable' if ok else 'probe_failed'}
+                result = self.probe(snapshot, target=TARGET, follow_redirects=False, timeout=10, admit=admit)
+                ok = result is True or (isinstance(result, dict) and result.get("ok") is True)
+                return 200, {'ok': ok, 'code': 'reachable' if ok else 'probe_failed', **({'info': result.get('info', {})} if ok and isinstance(result, dict) else {})}
             finally:
                 self._probe_lock.release()
         if path == BASE + '/bind' and method == 'POST':
@@ -181,8 +182,9 @@ class ProxySlotsAdmin:
                     raise SlotStoreError('invalid_endpoint')
                 return current
             admit()
-            ok = self.probe(snapshot, target=TARGET, follow_redirects=False,
-                            timeout=10, admit=admit) is True
-            return 200, {'ok': ok, 'code': 'reachable' if ok else 'probe_failed'}
+            result = self.probe(snapshot, target=TARGET, follow_redirects=False,
+                            timeout=10, admit=admit)
+            ok = result is True or (isinstance(result, dict) and result.get("ok") is True)
+            return 200, {'ok': ok, 'code': 'reachable' if ok else 'probe_failed', **({'info': result.get('info', {})} if ok and isinstance(result, dict) else {})}
         finally:
             self._probe_lock.release()
