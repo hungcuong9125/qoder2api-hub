@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix="qd-account-vpc-") as root:
         calls.append(req.full_url)
         return Response(json.dumps({"token": "dt-fixture", "user_id": "oauth-fixture"}).encode())
     opener = mock.Mock(open=fake_open)
-    with mock.patch.object(A, "_opener_for_request", return_value=opener), mock.patch.object(
+    with mock.patch('qoder_transport.open_url', side_effect=fake_open), mock.patch.object(
             A, "http_json", return_value={"id": "oauth-fixture", "name": "fixture"}) as http_stub:
         result = pool.poll_login(started["state"])
     check("OAuth poll remains on initial instance", calls[0].startswith(b.realm_config()["openapi"] + "/"))
@@ -114,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="qd-account-vpc-") as root:
     def cancelled_open(req, **kwargs):
         pool.cancel_login(cancelled["state"])
         return Response(json.dumps({"token": "dt-fixture", "user_id": "cancelled-user"}).encode())
-    with mock.patch.object(A, "_opener_for_request", return_value=mock.Mock(open=cancelled_open)), mock.patch.object(
+    with mock.patch('qoder_transport.open_url', side_effect=cancelled_open), mock.patch.object(
             A, "http_json", return_value={"id": "cancelled-user"}):
         late = pool.poll_login(cancelled["state"])
     check("cancelled in-flight OAuth cannot import account", late["status"] == "cancelled" and pool.get("cancelled-user") is None)
@@ -204,7 +204,8 @@ with tempfile.TemporaryDirectory(prefix="qd-vpc-home-") as home, tempfile.Tempor
                   and not loader.called)
 
 # Model discovery and inference must reach each selected account's gateway,
-# including the redirect-aware transport, not just return correct cfg strings.
+# including explicit account-owned no-redirect transport, not just cfg strings.
+import qoder_transport
 class Stream(io.BytesIO):
     def read(self, size=-1):
         return super().read(size)
@@ -217,18 +218,22 @@ for instance in ("fixture-a", "fixture-b"):
     session.headers.return_value = {"X-Fixture": selected.uid}
     seen = []
     def transport(req, **kwargs):
+        assert kwargs['owner'].identity == selected.uid
+        assert kwargs['route'].mode == 'direct'
+        assert kwargs['follow_redirects'] is False
         seen.append(req.full_url)
         return Stream(b'{"chat": []}')
-    with mock.patch.object(P, "POOL", mock.Mock(pick=mock.Mock(return_value=selected))), mock.patch.object(
+    pool.accounts = [selected]
+    with mock.patch.object(P, "POOL", pool), mock.patch.object(pool, 'pick', return_value=selected), mock.patch.object(
             P.SESSIONS, "get", return_value=session), mock.patch.object(
-            A, "_opener_for_request", return_value=mock.Mock(open=transport)), mock.patch.object(
+            qoder_transport, "open_url", side_effect=transport), mock.patch.object(
             P, "validate_public_http_url", side_effect=lambda url: url):
         P.read_dynamic_models("cn")
     check(instance + " discovery uses account gateway transport", seen and
           seen[0].startswith(selected.realm_config()["gateway"] + "/"), seen)
     seen.clear()
-    with mock.patch.object(P.SESSIONS, "get", return_value=session), mock.patch.object(
-            A, "_opener_for_request", return_value=mock.Mock(open=transport)), mock.patch.object(
+    with mock.patch.object(P, 'POOL', pool), mock.patch.object(P.SESSIONS, "get", return_value=session), mock.patch.object(
+            qoder_transport, "open_url", side_effect=transport), mock.patch.object(
             P, "validate_public_http_url", side_effect=lambda url: url):
         response, used, _ = P.open_upstream({"model": "auto", "messages": [{"role": "user", "content": "fixture"}]},
                                            target_realm="cn", only_account=selected)

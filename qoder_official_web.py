@@ -47,7 +47,29 @@ def service_origin(account):
     return origin
 
 
+def snapshot(account):
+    """Pin canonical route and credential copy together for tool cache/signing."""
+    import copy
+    from qoder_egress import account_snapshot
+    try:
+        route = account_snapshot(qoder_accounts._ACTIVE_POOL, account, 'official-web')
+        result = copy.copy(account)
+        result._official_web_route = route
+        return result
+    except Exception:
+        raise OfficialWebError('official web route unavailable') from None
+
+
 def _request(account, path, payload):
+    if not hasattr(account, '_official_web_route'):
+        account = snapshot(account)
+    route = account._official_web_route
+    try:
+        if route.owner.identity != account.uid or route.owner.purpose != 'official-web':
+            raise ValueError('owner')
+        route.admit(route)
+    except Exception:
+        raise OfficialWebError('official web route unavailable') from None
     url = service_origin(account) + path + "?Encode=1"
     envelope = {"payload": json.dumps(payload, ensure_ascii=False,
                                        separators=(",", ":")),
@@ -61,7 +83,7 @@ def _request(account, path, payload):
         # original URL and avoid automatic retries for billable tools.
         result = qoder_accounts.http_json(
             url, data=body.encode("ascii"), headers=headers, timeout=15, retries=1,
-            follow_redirects=False)
+            follow_redirects=False, route=route, owner=route.owner)
     except urllib.error.HTTPError as exc:
         status = exc.code
         exc.close()

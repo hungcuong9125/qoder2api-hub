@@ -33,6 +33,8 @@ def check(label, ok, extra=None):
 
 
 D = tempfile.mkdtemp(prefix="qd-qguard-")
+# Synthetic canonical registry; HTTP responses remain mocked below.
+_route_pool = A.AccountPool(D)
 _orig_http = A.http_json
 
 
@@ -41,6 +43,7 @@ def _mk(uid):
     acc = A.Account({"uid": uid, "realm": "cn", "accessToken": "dt-x"}, path)
     acc.enabled = True
     acc.expires_at = 0
+    _route_pool.accounts.append(acc)
     return acc
 
 

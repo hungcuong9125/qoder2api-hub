@@ -1873,7 +1873,8 @@ def upstream_clock_skew(timeout=4.0):
     try:
         base = openapi_candidates("cn")[0]
         req = urllib.request.Request(base.rstrip("/") + "/", method="HEAD")
-        with _opener_for_request().open(req, timeout=timeout) as resp:
+        from qoder_egress import system_open
+        with system_open(req, purpose='clock', legacy_policy='env', timeout=timeout) as resp:
             date_hdr = resp.headers.get("Date")
         if not date_hdr:
             return None
@@ -1883,9 +1884,16 @@ def upstream_clock_skew(timeout=4.0):
 
 
 def http_json(url, data=None, method=None, headers=None, timeout=30,
-              retries=3, backoff=1.0, log=None, *, follow_redirects=True):
+              retries=3, backoff=1.0, log=None, *, follow_redirects=True,
+              route=None, owner=None):
     """urlopen + json decode with retries. 所有 openapi 调用统一走这里。"""
-    validate_public_http_url(url)
+    # Missing ownership is rejected before DNS, including developer diagnostics.
+    from qoder_transport import open_url, TransportError
+    from qoder_egress import validate_route_url
+    def validate_routed_url(target):
+        return validate_route_url(target, route=route, owner=owner,
+                                  validator=validate_public_http_url)
+    validate_routed_url(url)
     attempts = max(1, int(retries or 1))
     last = None
     for attempt in range(1, attempts + 1):
@@ -1896,13 +1904,20 @@ def http_json(url, data=None, method=None, headers=None, timeout=30,
             headers=headers or {},
         )
         try:
-            opener = _opener_for_request(follow_redirects=follow_redirects)
-            with opener.open(req, timeout=timeout) as resp:
+            response = open_url(req, route=route, owner=owner, timeout=timeout,
+                                follow_redirects=follow_redirects,
+                                validate_url=validate_routed_url,
+                                redirect_handler=_VpcRedirectHandler())
+            with response as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
             last = exc
-            if attempt >= attempts or not _retryable(exc):
+            if (attempt >= attempts or isinstance(exc, TransportError)
+                    or (route is not None and req.get_method() not in ('GET', 'HEAD'))
+                    or not _retryable(exc)):
                 break
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()  # release the failed exchange before another admission
             if log:
                 log("network retry %d/%d after %s" % (attempt, attempts, exc))
             time.sleep(backoff * attempt)
@@ -1917,7 +1932,7 @@ def http_json(url, data=None, method=None, headers=None, timeout=30,
 # API Key 列表整体覆盖（实测会导致默认密码 admin 重新可用、Key 全清）。
 RESERVED_ACCOUNT_UIDS = frozenset({
 "settings", "machine_identity", "usage", "usage-summary",
-"scheduler", "state", "models-cache", "max-output-limits",
+"scheduler", "state", "models-cache", "max-output-limits", "egress", "proxy-slots",
 })
 
 
@@ -1937,6 +1952,13 @@ class Account(object):
     def __init__(self, data, path=None):
         data = data or {}
         self.path = path
+        # Preserve malformed-present routing data verbatim: validation blocks it;
+        # ordinary serialization must never turn it into absent/legacy routing.
+        self._egress_present = "egress" in data
+        self.egress = copy.deepcopy(data.get("egress"))
+        self.egress_revision = data.get("egressRevision", 0)
+        self._legacy_proxy_present = "proxy" in data
+        self._legacy_proxy = copy.deepcopy(data.get("proxy"))
         self.uid = str(data.get("uid") or "")
         self.nickname = str(data.get("nickname") or "")
         # issue #69：账号备注（纯展示，不参与任何判定）
@@ -2068,7 +2090,14 @@ class Account(object):
         return not name.endswith("." + VPC_DOMAIN_SUFFIX)
 
     def to_dict(self):
+        routing = {}
+        if self._egress_present or self.egress is not None:
+            routing["egress"] = copy.deepcopy(self.egress)
+            routing["egressRevision"] = self.egress_revision
+        if self._legacy_proxy_present:
+            routing["proxy"] = copy.deepcopy(self._legacy_proxy)
         return {
+            **routing,
             "uid": self.uid,
             "nickname": self.nickname,
             "group": self.group,
@@ -2743,6 +2772,19 @@ class Account(object):
             self.last_error = "no refresh token; sign in again"
         return False
 
+    def _http_json(self, url, *args, **kwargs):
+        """Canonical account-only JSON seam; snapshot is retained across retries."""
+        from qoder_egress import EgressError
+        pool = _ACTIVE_POOL
+        if pool is None:
+            raise EgressError('account_registry_required')
+        route = pool.egress.account_route(self, purpose='account-json')
+        if route.mode in ('legacy', 'env'):
+            raise EgressError('explicit_proxy_migration_required')
+        if 'route' in kwargs or 'owner' in kwargs:
+            raise EgressError('route_override_forbidden')
+        return http_json(url, *args, route=route, owner=route.owner, **kwargs)
+
     def _post_token(self, url, payload, kind):
         headers = {
             "Content-Type": "application/json",
@@ -2751,7 +2793,7 @@ class Account(object):
             "User-Agent": self.realm_config().get("ua") or CLIENT_UA,
         }
         try:
-            data = http_json(url, data=json.dumps(payload).encode(), method="POST",
+            data = self._http_json(url, data=json.dumps(payload).encode(), method="POST",
                              headers=headers, timeout=30)
         except urllib.error.HTTPError as exc:
             try:
@@ -3025,6 +3067,9 @@ class Account(object):
         那说明地址是对的，只是这次被拒。fallback=False 时只探主基址（legacy
         端点在国际版必然 404，多探一个基址就是白等一个 RTT）。
         """
+        from qoder_egress import EgressError
+        from qoder_proxy_slots import SlotStoreError
+        from qoder_transport import TransportError
         last = (None, 0, "no openapi candidate")
         # 已知 404：直接返回（否则 intl 的 legacy 端点每次都要 0.x~10s 才失败，
         # 签到因此慢到不可用；TTL 6h 后允许重探，端点上线仍能被发现）。
@@ -3038,7 +3083,7 @@ class Account(object):
             url = base + path
             tried += 1
             try:
-                return http_json(url, method=method, headers=headers,
+                return self._http_json(url, method=method, headers=headers,
                                  data=data, timeout=timeout,
                                  retries=retries), 200, ""
             except urllib.error.HTTPError as exc:
@@ -3054,6 +3099,8 @@ class Account(object):
                         return last
                     continue          # 首个基址 404：再试一个候选
                 return last
+            except (EgressError, SlotStoreError, TransportError) as exc:
+                return None, 0, exc.code  # no host fallback for route/proxy failures
             except Exception as exc:
                 last = (None, 0, "%s @ %s" % (str(exc)[:100], base))
                 continue              # 连接层失败：换下一个基址
@@ -3105,7 +3152,7 @@ class Account(object):
                 and getattr(self, "machine_headers_state", "") == MACHINE_HEADERS_OMITTED \
                 and not _machine_minimal_disabled():
             try:
-                q2 = http_json(self.realm_config()["openapi"] + PATH_CAMPAIGNS,
+                q2 = self._http_json(self.realm_config()["openapi"] + PATH_CAMPAIGNS,
                                method="GET",
                                headers=self.desktop_headers(minimal=True),
                                timeout=15, retries=1)
@@ -3211,7 +3258,7 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + (PATH_CAMPAIGN_REWARD % campaign_id)
         try:
-            return http_json(url, method="GET", headers=self.desktop_headers(),
+            return self._http_json(url, method="GET", headers=self.desktop_headers(),
                              timeout=20, retries=1)
         except Exception as exc:
             return {"error": str(exc)}
@@ -3231,7 +3278,7 @@ class Account(object):
         try:
             headers = self.desktop_headers()
             headers["Content-Type"] = "application/json"
-            r = http_json(url, data=b"{}", method="POST",
+            r = self._http_json(url, data=b"{}", method="POST",
                           headers=headers, timeout=20, retries=1)
         except urllib.error.HTTPError as exc:
             try:
@@ -3552,7 +3599,7 @@ class Account(object):
         other = "cn" if self.realm != "cn" else "intl"
         try:
             url = get_realm_config(other)["openapi"] + PATH_QUOTA
-            q = http_json(url, method="GET", headers=self.headers(),
+            q = self._http_json(url, method="GET", headers=self.headers(),
                           timeout=20, retries=1)
         except Exception:
             return ""
@@ -3602,7 +3649,7 @@ class Account(object):
                 row = {"url": url, "host": host, "path": path,
                        "status": None, "ok": False, "fields": []}
                 try:
-                    body = http_json(url, method="GET",
+                    body = self._http_json(url, method="GET",
                                       headers=self.headers(),
                                       timeout=8, retries=0)
                 except urllib.error.HTTPError as exc:
@@ -3698,7 +3745,7 @@ class Account(object):
         if not self._credits_source_allowed(host):
             return None  # 忽略公网或其它实例遗留的额度来源缓存。
         try:
-            body = http_json(host + path, method="GET", headers=self.headers(),
+            body = self._http_json(host + path, method="GET", headers=self.headers(),
                              timeout=20, retries=0)
         except Exception:
             return None
@@ -3727,14 +3774,14 @@ class Account(object):
         url = cfg["openapi"] + PATH_QUOTA
         hint = ""
         try:
-            q = http_json(url, method="GET", headers=self.headers(), timeout=30)
+            q = self._http_json(url, method="GET", headers=self.headers(), timeout=30)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 # issue #40：403 常见于 WAF/出口被拦、或令牌区域标记错误。
                 # 先用**桌面端同款头**重试一次（官方客户端会用这套），仍失败
                 # 再给出可操作说明——不再把裸 403 当唯一信息。
                 try:
-                    q = http_json(url, method="GET",
+                    q = self._http_json(url, method="GET",
                                   headers=self.desktop_headers(), timeout=30)
                 except Exception as exc2:
                     # issue #141：默认端点失败 -> 主动探测一次（限 6 个候选），
@@ -3955,7 +4002,7 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + PATH_PLAN
         try:
-            p = http_json(url, method="GET", headers=self.headers(), timeout=15,
+            p = self._http_json(url, method="GET", headers=self.headers(), timeout=15,
                           retries=1)
         except Exception:
             return self.plan
@@ -3971,7 +4018,7 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + PATH_PRO_ELIGIBILITY
         try:
-            m = http_json(url, method="GET", headers=self.headers(), timeout=15,
+            m = self._http_json(url, method="GET", headers=self.headers(), timeout=15,
                           retries=1)
             return True, bool(m.get("eligible"))
         except urllib.error.HTTPError as exc:
@@ -3986,7 +4033,7 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + PATH_PRO_CLAIM
         try:
-            m = http_json(url, data=b"{}", method="POST", headers=self.headers(),
+            m = self._http_json(url, data=b"{}", method="POST", headers=self.headers(),
                           timeout=15, retries=1)
         except urllib.error.HTTPError as exc:
             try:
@@ -4088,6 +4135,44 @@ class SessionAffinity(object):
 # AccountPool
 # ---------------------------------------------------------------------------
 _ACTIVE_POOL = None
+
+
+def local_backup_snapshot(directory):
+    """Read durable account files without opening a second live store owner.
+
+    Does not reload or replace the active pool, and never exports slot secrets.
+    Offline callers still acquire the exclusive store ownership lock.
+    """
+    from contextlib import ExitStack
+    from qoder_egress import ROUTE_LOCK
+    from qoder_proxy_slots import SlotStore
+    base = Path(directory).resolve()
+    with ROUTE_LOCK, ExitStack() as stack:
+        pool = _ACTIVE_POOL
+        if (pool is not None and Path(pool.dir).resolve() == base
+                and pool.egress.store.status()['available']):
+            # Ownership remains held by the live coordinator throughout capture.
+            stack.enter_context(pool._lock)
+        else:
+            owner = SlotStore(base, route_lock=ROUTE_LOCK)
+            stack.callback(owner.close)
+        stack.enter_context(_SAVE_LOCK)
+        accounts = []
+        for path in sorted(base.glob('*.json')):
+            if path.name in ('settings.json', 'active_realm.json'):
+                continue
+            try:
+                if path.is_symlink():
+                    raise ValueError('symlink')
+                data = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(data, dict):
+                    raise ValueError('account object required')
+                account = Account(data, str(path))
+            except Exception:
+                raise OSError('some account files could not be read; no backup written') from None
+            if account.uid:
+                accounts.append(account)
+        return build_export_document(accounts, include_secrets=True)
 
 
 def add_to_pool(account):
@@ -4384,6 +4469,10 @@ class AccountPool(object):
         self.quota_refresher = None
         # task-61 §2.6：临期加权轮询的运行期状态（uid -> 当前累计权重，重启即重置）
         self._expiry_weights = {}
+        from qoder_egress import EgressCoordinator, ROUTE_LOCK
+        from qoder_proxy_slots import SlotStore
+        self.egress = EgressCoordinator(
+            self, SlotStore(self.dir, route_lock=ROUTE_LOCK))
         _ACTIVE_POOL = self
 
     def load(self):
@@ -4423,6 +4512,20 @@ class AccountPool(object):
 
     def add(self, account):
         with self._lock:
+            uid = account.uid
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid) or
+                    is_reserved_account_uid(uid) or
+                    uid.upper() in {"CON", "PRN", "AUX", "NUL"} or
+                    re.fullmatch(r"(?:COM|LPT)[1-9]", uid.upper())):
+                raise ValueError("invalid_account_uid")
+            if any(a.uid != uid and a.uid.casefold() == uid.casefold()
+                   for a in self.accounts):
+                raise ValueError("account_uid_collision")
+            if os.path.isdir(self.dir):
+                for name in os.listdir(self.dir):
+                    if (name.casefold() == (uid + ".json").casefold() and
+                            name != uid + ".json"):
+                        raise ValueError("account_uid_collision")
             existing = self.get(account.uid)
             if existing is not None:
                 if existing.realm_config()["domain"] != account.realm_config()["domain"]:
@@ -4437,10 +4540,22 @@ class AccountPool(object):
                     account.last_checkin = existing.last_checkin
                 if not account.personal_token and existing.personal_token:
                     account.personal_token = existing.personal_token
-                self.accounts[self.accounts.index(existing)] = account
-            else:
-                self.accounts.append(account)
-            account.save(self.dir)
+                # Reimport preserves the committed route, never incoming defaults.
+                account._egress_present = existing._egress_present
+                account.egress = copy.deepcopy(existing.egress)
+                account.egress_revision = existing.egress_revision
+                account._legacy_proxy_present = existing._legacy_proxy_present
+                account._legacy_proxy = copy.deepcopy(existing._legacy_proxy)
+            # Do not publish an unpublished candidate when persistence fails.
+            # Serialize invalidation with background saves using the existing
+            # save lock; broader route-lock integration is handled separately.
+            with _SAVE_LOCK:
+                account.save(self.dir)
+                if existing is not None:
+                    existing._superseded = True
+                    self.accounts[self.accounts.index(existing)] = account
+                else:
+                    self.accounts.append(account)
             return account
 
     def remove(self, uid):
@@ -4448,8 +4563,10 @@ class AccountPool(object):
             account = self.get(uid)
             if account is None:
                 return False
-            account.delete()
-            self.accounts.remove(account)
+            with _SAVE_LOCK:
+                account.delete()
+                account._superseded = True
+                self.accounts.remove(account)
             return True
 
     # -- 限额护栏（task-61）------------------------------------------------
@@ -4884,7 +5001,28 @@ class AccountPool(object):
                 pass
         return str(uuid.uuid4())
 
-    def start_login(self, realm="cn", platform="CLI", vpc=None):
+    def _login_route(self, cfg, egress):
+        from qoder_egress import EgressError
+        route = self.egress.start_login(egress, ttl=LOGIN_TTL_SECONDS)
+        if route.mode not in ('direct', 'slot') or (route.mode == 'slot' and cfg.get('vpc_instance')):
+            self.egress.cancel_login(route.owner.identity)
+            raise EgressError('login_route_unsupported')
+        return route
+
+    def _activate_login(self, account, route):
+        from qoder_egress import binding_from, EgressError
+        with self.egress.lock, self._lock:
+            binding = self.egress.login_binding(route)
+            existing = self.get(account.uid)
+            if existing is not None and binding_from(existing.to_dict()) != binding:
+                raise EgressError('existing_account_binding_conflict')
+            account.egress = binding
+            account._egress_present = True
+            self.add(account)
+            self.egress.cancel_login(route.owner.identity)
+        return account
+
+    def start_login(self, realm="cn", platform="CLI", vpc=None, egress=None):
         """构造 PKCE 设备授权 URL（浏览器打开完成授权）。
 
         双区 URL 参数差异（官方逆向）：
@@ -4907,10 +5045,12 @@ class AccountPool(object):
             q["client_id"] = cfg["client_id"]
             q["machine_id"] = self._local_machine_id(realm, vpc)
         auth_url = cfg["website"] + "/device/selectAccounts?" + urllib.parse.urlencode(q)
+        route = self._login_route(cfg, egress)
         state = "qd-%d" % time.time_ns()
-        with self._lock:
+        with self.egress.lock, self._lock:
             self.logins[state] = {
                 "created": time.time(),
+                "route": route,
                 "verifier": verifier,
                 "nonce": nonce,
                 "region": realm,
@@ -4922,15 +5062,23 @@ class AccountPool(object):
                 "platform": platform, "vpcEndpoint": cfg.get("vpc_instance", "")}
 
     def poll_login(self, state):
+        state = str(state or '').strip()
+        try:
+            return self._poll_login_routed(state)
+        except Exception:
+            self.cancel_login(state)
+            return {'status': 'error', 'message': 'Login route or activation rejected; restart login with the saved account binding.'}
+
+    def _poll_login_routed(self, state):
         state = str(state or "").strip()
         with self._lock:
             info = self.logins.get(state)
         if not info:
             return {"status": "unknown",
                     "message": "state not recognised - start the login again"}
+        route = info['route']
         if time.time() - info["created"] > LOGIN_TTL_SECONDS:
-            with self._lock:
-                self.logins.pop(state, None)
+            self.cancel_login(state)
             return {"status": "expired", "message": "login window expired - start again"}
         realm = info.get("region") or "cn"
         cfg = info.get("endpoint_config") or get_realm_config(realm)
@@ -4940,30 +5088,39 @@ class AccountPool(object):
             "challenge_method": "S256",
         })
         url = cfg["openapi"] + PATH_DEVICE_POLL + "?" + q
-        validate_public_http_url(url)
-        # task-80 判定：本调用**不带账号凭证**（device flow 的 nonce/verifier
-        # challenge，无 Authorization），且依赖原始 HTTPError 语义
-        # （404/202 = 尚未授权 -> pending）——**故意保留直连**，不收口。
+        from qoder_transport import open_url, TransportError
+        from qoder_egress import admitted_validator
+        validate_target = admitted_validator(route, validate_public_http_url)
+        self.egress.validate_login(route)
+        validate_target(url)
         req = urllib.request.Request(url, method="GET", headers={
             "Accept": "application/json",
             "User-Agent": "QoderWork",
         })
         try:
-            with _opener_for_request().open(req, timeout=20) as resp:
+            with open_url(req, route=route, owner=route.owner, timeout=20,
+                          follow_redirects=False, validate_url=validate_target) as resp:
                 raw = resp.read().decode("utf-8")
                 status = resp.status
         except urllib.error.HTTPError as exc:
             # 404 / 202 = 用户尚未完成授权（继续轮询）
             if exc.code in (404, 202):
+                exc.close()
                 return {"status": "pending",
                         "message": "等待浏览器完成 Qoder 设备授权"}
-            try:
-                body = exc.read().decode("utf-8", "replace")
-            except Exception:
-                body = ""
-            return {"status": "error", "message": "poll http %d %s" % (exc.code, body[:160])}
-        except Exception as exc:
-            return {"status": "pending", "message": "poll error: %s" % exc}
+            exc.close()
+            self.cancel_login(state)
+            return {"status": "error", "message": "poll http %d" % exc.code}
+        except TransportError as exc:
+            if (exc.retryable and not exc.delivery_uncertain and
+                    exc.phase in ('proxy_connect', 'origin_connect')):
+                self.egress.validate_login(route)
+                return {'status': 'pending', 'message': 'Login connection unavailable; retry polling.'}
+            self.cancel_login(state)
+            return {'status': 'error', 'message': 'Login transport rejected; restart login.'}
+        except Exception:
+            self.cancel_login(state)
+            return {"status": "error", "message": "login transport unavailable; restart login"}
         if status in (404, 202):
             return {"status": "pending", "message": "等待浏览器完成 Qoder 设备授权"}
         try:
@@ -4988,14 +5145,15 @@ class AccountPool(object):
                 "Accept": "application/json",
                 "User-Agent": cfg.get("ua") or CLIENT_UA,
                 "Authorization": "Bearer " + token,
-            }, timeout=15, retries=1)
+            }, timeout=15, retries=1, route=route, owner=route.owner, follow_redirects=False)
             uid = str(ui.get("id") or uid)
             nickname = str(ui.get("name") or "")
             user_type = str(ui.get("user_type") or "") or DEFAULT_USER_TYPE
             org_id = str(ui.get("organization_id") or ui.get("organizationId") or "")
             org_name = str(ui.get("organization_name") or ui.get("organizationName") or "")
         except Exception:
-            user_type, org_id, org_name = DEFAULT_USER_TYPE, "", ""
+            self.cancel_login(state)
+            raise ValueError('login_userinfo_failed') from None
 
         account = Account({
             "uid": uid or ("q-" + uuid.uuid4().hex[:24]),
@@ -5013,19 +5171,33 @@ class AccountPool(object):
             "organizationId": org_id,
             "organizationName": org_name,
         })
-        with self._lock:
+        with self.egress.lock, self._lock:
             if self.logins.get(state) is not info:
                 return {"status": "cancelled", "message": "login was cancelled"}
-            self.add(account)
+            self._activate_login(account, route)
             self.logins.pop(state, None)
         return {"status": "ok", "account": account.public()}
 
     def cancel_login(self, state):
-        with self._lock:
-            return self.logins.pop(state, None) is not None
+        with self.egress.lock, self._lock:
+            info = self.logins.pop(state, None)
+            if info:
+                self.egress.cancel_login(info['route'].owner.identity)
+            return info is not None
 
     # -- PAT 导入 ----------------------------------------------------------
-    def import_pat(self, pat, realm="cn", vpc=None):
+    def import_pat(self, pat, realm="cn", vpc=None, egress=None):
+        cfg = realm_config_for(realm, vpc)
+        route = self._login_route(cfg, egress)
+        try:
+            return self._import_pat_routed(pat, realm, vpc, route)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise ValueError('login_upstream_rejected') from None
+        finally:
+            self.egress.cancel_login(route.owner.identity)
+
+    def _import_pat_routed(self, pat, realm, vpc, route):
         """导入 pt- 个人访问令牌：交换 jobToken 并拉取身份后入库。"""
         pat = str(pat or "").strip()
         if not pat.startswith("pt-"):
@@ -5038,7 +5210,7 @@ class AccountPool(object):
                          headers={"Content-Type": "application/json",
                                   "Accept": "application/json",
                                   "User-Agent": cfg.get("ua") or CLIENT_UA},
-                         timeout=30)
+                         timeout=30, retries=1, route=route, owner=route.owner, follow_redirects=False)
         token = data.get("token") or ""
         if not token:
             raise ValueError("jobToken exchange returned no token")
@@ -5048,14 +5220,14 @@ class AccountPool(object):
                            headers={"Accept": "application/json",
                                     "User-Agent": cfg.get("ua") or CLIENT_UA,
                                     "Authorization": "Bearer " + token},
-                           timeout=15, retries=2)
+                           timeout=15, retries=1, route=route, owner=route.owner, follow_redirects=False)
             uid = str(ui.get("id") or "")
             nickname = str(ui.get("name") or "")
             user_type = str(ui.get("user_type") or "") or DEFAULT_USER_TYPE
             org_id = str(ui.get("organization_id") or ui.get("organizationId") or "")
             org_name = str(ui.get("organization_name") or ui.get("organizationName") or "")
         except Exception:
-            pass
+            raise ValueError('login_userinfo_failed') from None
         if data.get("expires_in"):
             exp = int(time.time() + int(data["expires_in"]) / 1000)
         else:
@@ -5077,8 +5249,7 @@ class AccountPool(object):
             "organizationId": org_id,
             "organizationName": org_name,
         })
-        self.add(account)
-        return account
+        return self._activate_login(account, route)
 
 
 def _make_pkce():

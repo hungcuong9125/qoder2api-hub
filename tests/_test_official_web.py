@@ -30,14 +30,14 @@ P.ACCOUNTS_DIR = os.environ["ACCOUNTS_DIR"]
 
 
 def account(uid="test-one", realm="cn", vpc=False, gateway=None):
-    return SimpleNamespace(
-        uid=uid, access_token="test-secret-" + realm + "-" + uid, realm=realm,
-        realm_config=lambda: {
+    result = A.Account({'uid': uid, 'realm': realm, 'accessToken': 'test-secret-' + realm + '-' + uid})
+    result.realm_config = lambda: {
             "gateway": gateway if gateway is not None else (
                 "https://api3.qoder.sh" if realm == "intl" else "https://gateway.qoder.com.cn"),
             "vpc_instance": "private-instance" if vpc else "",
-        },
-    )
+        }
+    A._ACTIVE_POOL.accounts = [a for a in A._ACTIVE_POOL.accounts if a.uid != uid] + [result]
+    return result
 
 
 def page_items():
@@ -47,6 +47,10 @@ def page_items():
 
 class OfficialWebTests(unittest.TestCase):
     def setUp(self):
+        self.registry_tmp = tempfile.TemporaryDirectory(prefix='official-registry-')
+        self.addCleanup(self.registry_tmp.cleanup)
+        self.registry = A.AccountPool(self.registry_tmp.name)
+        self.addCleanup(self.registry.egress.store.close)
         self.env = mock.patch.dict(os.environ, {"QD_WEB_TOOLS_BACKEND": "qoder"})
         self.env.start()
         self.transport = mock.patch.object(A, "http_json", return_value=page_items())
@@ -91,17 +95,20 @@ class OfficialWebTests(unittest.TestCase):
         self.assertIsInstance(handlers[0], A._NoRedirectHandler)
         self.transport.stop()
         response = io.BytesIO(json.dumps(page_items()).encode("utf-8"))
-        with mock.patch.object(A, "_opener_for_request", return_value=opener) as build, \
-                mock.patch.object(opener, "open", return_value=response), \
+        import qoder_transport
+        with mock.patch.object(qoder_transport, 'open_url', return_value=response) as opened, \
                 mock.patch.object(A, "validate_public_http_url"):
             self.assertTrue(O.search(self.acc, "test")["ok"])
-        build.assert_called_once_with(follow_redirects=False)
+        self.assertIs(opened.call_args.kwargs['follow_redirects'], False)
+        self.assertEqual(opened.call_args.kwargs['owner'].identity, self.acc.uid)
 
     def test_request_cache_separates_official_origins_and_account_identity(self):
         evidence = WebEvidence()
         config = {"backend": "qoder"}
 
         def lookup(acc):
+            # Each credential variant becomes canonical before its cache lookup.
+            self.registry.accounts = [acc]
             results = []
             W.run_tool("web_search", {"query": "docs"}, account=acc, context=evidence,
                        on_result=results.append, config=config)
@@ -164,7 +171,12 @@ class OfficialWebTests(unittest.TestCase):
             acc = account("shared-uid", realm=realm)
             with self.subTest(realm=realm), mock.patch.object(O.SESSIONS, "get", wraps=O.SESSIONS.get) as signer:
                 self.assertTrue(O.search(acc, "query")["ok"])
-                signer.assert_called_once_with(acc)
+                signer.assert_called_once()
+                signed_account = signer.call_args.args[0]
+                self.assertEqual(signed_account.uid, acc.uid)
+                self.assertEqual(signed_account.realm, acc.realm)
+                self.assertEqual(signed_account.access_token, acc.access_token)
+                self.assertEqual(signed_account._official_web_route.owner.identity, acc.uid)
                 self.assertEqual(self.http.call_args.args[0], origin + O.SEARCH_PATH + "?Encode=1")
                 self.assertEqual(O.SESSIONS.get(acc).access_token, acc.access_token)
 

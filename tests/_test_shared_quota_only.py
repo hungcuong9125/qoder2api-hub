@@ -17,6 +17,8 @@ os.environ['QD_PROXY_USAGE_DIR'] = os.path.join(TMP.name, 'usage')
 os.environ['QD_NATIVE_IDENTITY'] = '0'
 P, A = bootstrap()
 declare_suite(__file__, ['qoder_accounts.py'])
+# Register synthetic records so the real account wrapper can validate identity.
+canonical_pool = A.AccountPool(os.environ['ACCOUNTS_DIR'])
 
 URL = A.get_realm_config('intl')['openapi'] + A.PATH_QUOTA
 SOURCE = {'host': A.get_realm_config('intl')['openapi'], 'path': A.PATH_QUOTA}
@@ -31,8 +33,10 @@ def payload(used=254, remain=5746, cap=6000, available=True, exceeded=False):
 
 
 def account(uid='quota-test', credits=None, path=None):
-    return A.Account({'uid': uid, 'realm': 'intl', 'accessToken': 'fake-token',
-                      'credits': copy.deepcopy(credits)}, path=path)
+    result = A.Account({'uid': uid, 'realm': 'intl', 'accessToken': 'fake-token',
+                        'credits': copy.deepcopy(credits)}, path=path)
+    canonical_pool.accounts = [result]
+    return result
 
 
 network_attempts = []
@@ -138,4 +142,5 @@ with mock.patch.object(socket.socket, 'connect', no_network):
           and (restored.credits or {}).get('remain_effective') == 5746, saved.get('credits'))
 
 check('出网次数为零', not network_attempts, network_attempts)
+canonical_pool.egress.store.close()
 finish()

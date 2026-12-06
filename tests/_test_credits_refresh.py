@@ -144,10 +144,15 @@ def _fake_http_checkin(url, data=None, method=None, headers=None, **kw):
     raise AssertionError("unexpected url " + url)
 
 
+# Keep transport mocked but register the synthetic accounts for route admission.
+import tempfile
+_route_tmp = tempfile.TemporaryDirectory(prefix='credits-route-')
+_route_pool = A.AccountPool(_route_tmp.name)
 _real_http = A.http_json
 try:
     A.http_json = _fake_http_checkin
     _acc_ci = A.Account({"uid": "u-ci", "realm": "cn", "accessToken": "tok"})
+    _route_pool.accounts = [_acc_ci]
     _res_ci = _acc_ci.checkin()
 finally:
     A.http_json = _real_http
@@ -167,6 +172,7 @@ try:
     A.http_json = lambda *a, **k: dict(_DEGENERATE)
     _acc_dg = A.Account({"uid": "u-dg", "realm": "intl",
                          "accessToken": "tok"})
+    _route_pool.accounts = [_acc_dg]
     _res_dg = _acc_dg.fetch_credits()
 finally:
     A.http_json = _real_http
@@ -196,4 +202,6 @@ _js40 = open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 check("#40 面板对空额度显示 0*（不是「未查询」）",
       "空额度" in _js40 and "creditsDegraded" in _js40)
 
+_route_pool.egress.store.close()
+_route_tmp.cleanup()
 finish()

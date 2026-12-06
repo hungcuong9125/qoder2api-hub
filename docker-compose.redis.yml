@@ -6,6 +6,9 @@ services:
     image: qoder2api-hub:redis-local
     build: .
     environment:
+      # Match the exact browser-facing origin; Docker bridge is not loopback.
+      # Local override: QD_PANEL_ORIGIN=http://localhost:8790 (no trailing slash).
+      - QD_PANEL_ORIGIN=${QD_PANEL_ORIGIN:-http://127.0.0.1:8790}
       - QD_SESSION_CACHE=redis
       - QD_SESSION_REDIS_URL=redis://qoder-redis:6379/0
       - QD_SESSION_CACHE_TTL=3600
